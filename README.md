@@ -9,15 +9,18 @@ and React frontend.
 
 The project follows the APIWatch v1.2.1 specifications.
 
-## Architecture
+## Planned Technology Stack
 
 - Backend: Django and Django REST Framework
 - Frontend: React and Vite
 - Database: PostgreSQL 16
-- Background processing: Celery
+- Background processing: Celery and Celery Beat
 - Message broker and caching: Redis
 - Reverse proxy: nginx
-- Containerization: Docker
+- HTTP networking: httpcore
+- DNS resolution: dnspython
+- Containerization: Docker and Docker Compose
+- Testing: pytest, pytest-django, and Locust or k6
 
 ## Repository Structure
 
@@ -25,7 +28,6 @@ The project follows the APIWatch v1.2.1 specifications.
     ├── backend/
     ├── frontend/
     ├── docs/
-    ├── docker-compose.yml
     ├── .gitignore
     └── README.md
 
@@ -55,4 +57,4 @@ Current task: Task 1.1 - Environment Verification and Repository Setup
 
 ## Project Status
 
-Under active development.
+Under active development. Application implementation has not started.

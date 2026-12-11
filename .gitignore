@@ -46,3 +46,17 @@ Desktop.ini
 # Temporary files
 *.tmp
 *.bak
+# Python packaging and build artifacts
+*.egg-info/
+.eggs/
+wheels/
+
+# Additional Python tooling caches
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+
+# Additional test and coverage output
+.coverage.*
+coverage.xml
