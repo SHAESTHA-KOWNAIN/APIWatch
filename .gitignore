@@ -33,6 +33,8 @@ dist/
 build/
 .vite/
 npm-debug.log*
+frontend/coverage/
+frontend/.eslintcache
 
 # IDE and editor
 .idea/

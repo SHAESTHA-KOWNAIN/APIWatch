@@ -9,7 +9,7 @@ and React frontend.
 
 The project follows the APIWatch v1.2.1 specifications.
 
-## Planned Technology Stack
+## Technology Stack
 
 - Backend: Django and Django REST Framework
 - Frontend: React and Vite
@@ -43,18 +43,39 @@ The authoritative project specifications are maintained in `docs/`:
 
 ## Development Progress
 
-Current phase: Phase 1 - Foundation
+See the [implementation progress record](docs/IMPLEMENTATION_PROGRESS.md) for the current milestone and verified results.
 
-Current task: Task 1.1 - Environment Verification and Repository Setup
+## Run the development app
+
+From the repository root in PowerShell, start PostgreSQL.
+
+```powershell
+docker compose up -d --wait postgres
+```
+
+Use the project `.env` and start Django from the backend directory in Ubuntu WSL.
+
+```bash
+cd /mnt/c/Users/minha/Projects/APIWatch/backend
+source ~/.venvs/apiwatch/bin/activate
+python manage.py migrate
+python manage.py runserver 127.0.0.1:8000
+```
+
+In a separate PowerShell terminal at the repository root, start Vite.
+
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+Open [http://localhost:5173](http://localhost:5173). Vite forwards `/api/` to Django while preserving the browser-facing host.
 
 ## Development Principles
 
 - Follow APIWatch v1.2.1 as the source of truth.
-- Implement one task at a time.
+- Work through the approved implementation batch in development-plan order.
 - Verify implementations through tests.
 - Keep application responsibilities separated.
 - Avoid unnecessary infrastructure and abstraction.
-
-## Project Status
-
-Under active development. Application implementation has not started.
