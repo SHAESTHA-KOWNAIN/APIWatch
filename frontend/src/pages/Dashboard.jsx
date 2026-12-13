@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { useAuth } from '../auth/useAuth.js'
+import MonitorSession from '../monitors/Monitors.jsx'
 
 export default function Dashboard() {
   const { user, logout } = useAuth()
@@ -31,10 +32,7 @@ export default function Dashboard() {
         </button>
       </div>
       {failed && <p className="form-errors" role="alert">We couldn’t confirm logout. Please try again.</p>}
-      <section className="panel" aria-labelledby="monitors-title">
-        <h2 id="monitors-title">Monitors</h2>
-        <p>No monitors yet.</p>
-      </section>
+      <MonitorSession key={user.id} userId={user.id} />
     </div>
   )
 }

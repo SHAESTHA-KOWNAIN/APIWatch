@@ -43,8 +43,17 @@ export default function AuthProvider({ children }) {
     setSession({ status: 'ready', user: null })
   }
 
+  async function checkSession() {
+    try {
+      const user = await api.currentUser()
+      setSession((current) => current === session ? { status: 'ready', user } : current)
+    } catch {
+      // Keep service failures distinguishable from an expired session.
+    }
+  }
+
   return (
-    <AuthContext.Provider value={{ ...session, retry, login, logout, register: api.register }}>
+    <AuthContext.Provider value={{ ...session, retry, login, logout, checkSession, register: api.register }}>
       {children}
     </AuthContext.Provider>
   )

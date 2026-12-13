@@ -64,10 +64,10 @@ export function createApiClient() {
     return csrfBootstrap
   }
 
-  async function post(path, body) {
+  async function mutate(path, method, body) {
     const token = await getCsrfToken()
     try {
-      return await send(path, 'POST', body, token)
+      return await send(path, method, body, token)
     } catch (error) {
       // A different tab can rotate the cookie. Refresh on the next submission.
       if (error.status === 403 && csrfToken === token) csrfToken = undefined
@@ -75,7 +75,19 @@ export function createApiClient() {
     }
   }
 
+  const post = (path, body) => mutate(path, 'POST', body)
+  const detail = (id) => `/monitors/${id}/`
+
   return {
+    monitors: {
+      list: () => send('/monitors/', 'GET'),
+      detail: (id) => send(detail(id), 'GET'),
+      create: (data) => post('/monitors/', data),
+      edit: (id, data) => mutate(detail(id), 'PATCH', data),
+      remove: (id) => mutate(detail(id), 'DELETE'),
+      pause: (id) => post(detail(id) + 'pause'),
+      resume: (id) => post(detail(id) + 'resume'),
+    },
     register: (credentials) => post('/auth/register', credentials),
     async login(credentials) {
       const data = await post('/auth/login', credentials)
