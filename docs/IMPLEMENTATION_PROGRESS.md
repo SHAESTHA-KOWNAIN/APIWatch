@@ -12,8 +12,8 @@ The five authoritative specifications are v1.2.1 (Errata 1). The user owns Git s
 
 ## Phase 2 — Monitor Management
 
-- **Batch A — Approved, awaiting manual commit and push.** 2.1 Monitor model, database constraints and migrations. 2.2 Time-budget and execution configuration validation. 2.3 URL validation and SSRF address policy.
-- **Batch B — Not started.** 2.4 Owner-scoped monitor CRUD API. 2.5 Monitor update service, configuration versioning, pause/resume. 2.6 Backend integration and security regression tests.
+- **Batch A — Approved and committed.** 2.1 Monitor model, database constraints and migrations. 2.2 Time-budget and execution configuration validation. 2.3 URL validation and SSRF address policy. The user confirmed push and hosted CI success. Batch B started on clean `main` matching `origin/main` at `836c9e3`.
+- **Batch B — Approved, awaiting manual commit and push.** 2.4 Owner-scoped monitor CRUD API. 2.5 Monitor update service, configuration versioning, pause/resume. 2.6 Backend integration and security regression tests.
 - **Batch C — Not started.** 2.7 React monitor list, create/edit forms and management actions. 2.8 End-to-end verification and Phase 2 review.
 
 ## Batch A verification on 13 December 2026
@@ -23,7 +23,16 @@ The five authoritative specifications are v1.2.1 (Errata 1). The user owns Git s
 - Application validation matched the PostgreSQL budget expression across 32,400 configurations, including the 30-second overhead. Independent maxima matched for all 9,847 rejected combinations. The specifications leave the status grammar open. Batch A accepts one ASCII three-digit code or one inclusive, nondecreasing range within 100–599.
 - Review fixed ambiguous hexadecimal hosts and international hostname normalization with nontransitional UTS #46 (`idna==3.22`). Creation checks use cancellable `dnspython==2.9.2` lookups under one five-second deadline and reject late results. Only a missing record type allows single-family success. Socket auditing recorded zero network attempts across 134 SSRF tests. No HTTP requests are made to monitor targets.
 - **Stage B — Human verification passed.** The user confirmed 15/15 acceptance checks, Django shell tests A–E, the PostgreSQL schema and resolution of all three security review findings. Independent verification passed 265 backend tests (including 134 SSRF tests), six frontend tests, migration consistency, dependency integrity, Ruff, ESLint and the production build.
-- Batch B requires separate authorization. Task 2.5 must route execution edits through `update_monitor()` and guard direct edits. Bulk writes bypass application validation.
+
+## Batch B — API and service decisions
+
+- After focused review on 13 December 2026, **375 backend tests** passed (265 existing, 90 API, 20 service). Four tests confirmed lock contention through PostgreSQL. A separate connection deleted a monitor during DNS validation and PATCH returned 404. Ruff, pip integrity, Django checks, migration checks and the two-session HTTP script passed. Earlier Batch B checks passed ESLint, six frontend tests, Vite build, nginx syntax and authentication smoke.
+- Review fixed reverse FK ownership transfers and base-manager writes. Applied state-only migration `0002_guard_base_manager` (no table changes). For non-bulk reverse adds or insert conflicts, catch errors outside an explicit savepoint if continuing an outer transaction. Numeric settings require JSON integers. Pause, resume and delete accept no body or an empty object. The acceptance script attempts fixture cleanup and logout on assertion failures.
+- **Stage B — Human verification passed.** The user independently confirmed all 18 acceptance checks, 375 backend tests (23.31 seconds), four focused PostgreSQL concurrency tests (3.39 seconds), both monitor migrations applied without drift, and passing dependency, Ruff and Django checks. PostgreSQL was healthy, nginx configuration was valid, anonymous monitor access returned 403, and both nginx authentication and two-session monitor HTTP checks passed. Database inspection confirmed zero remaining monitors. Frontend lint, six tests and the production build passed. All six focused review findings were resolved. Hosted CI is pending manual push. Batch C requires separate authorization.
+- Session-authenticated, CSRF-protected routes follow Architecture §4. Lists are unpaginated, ascending by ID. FR-5's eight inputs are writable. GET is fixed, owner comes from the session and escalation is deferred. Unsupported and managed inputs return 400 on create and PATCH. Missing and unowned objects return the same 404.
+- Creation is due immediately. PATCH validates submitted URLs before locking, including repeated URLs. Omitted URLs skip DNS. Under a PostgreSQL row lock, `update_monitor()` merges the patch, validates the budget and bumps the version once for actual execution changes, scheduling an immediate check. Interval and name edits preserve the schedule.
+- Pause and resume return 200 with the monitor. Repeats are no-ops. Only a paused-to-active transition schedules a fresh check. Deletion is permanent. Model and manager guards prevent ordinary direct configuration edits and bulk inserts. Admin remains unregistered. Privileged SQL, private ORM paths and manually constructed plain querysets bypass application guards. Existing database tests use the latter to retain direct constraint coverage.
+- Phase 3 must abort queued runs in the locked edit/pause transactions (`CONFIG_CHANGED` / `PAUSED`). Finalization must discard stale versions and record paused results without changes to health, incidents or alerts. Login and creation rate limiting remain scheduled for Phase 7 under NFR-9.
 
 ## Later dependencies
 

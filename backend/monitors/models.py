@@ -10,7 +10,37 @@ from .ssrf import validate_monitor_url
 from .validation import INTERVALS, LIMITS, required_budget, validate_execution_config
 
 
+EXECUTION_FIELDS = frozenset({
+    "url", "timeout_seconds", "retry_count", "retry_delay_seconds",
+    "expected_status_codes", "max_redirects",
+})
+EDITABLE_FIELDS = EXECUTION_FIELDS | {"name", "interval_minutes"}
+_OBSERVATION_FIELDS = {"current_status", "last_checked_at", "next_check_at", "updated_at"}
+
+
+class MonitorQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        if kwargs.keys() - _OBSERVATION_FIELDS:
+            raise ValueError("Use the monitor service for configuration changes.")
+        if kwargs:
+            kwargs["updated_at"] = timezone.now()
+        return super().update(**kwargs)
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        # Reject before Django enters a savepoint-free bulk transaction.
+        fields = tuple(fields)
+        if set(fields) - _OBSERVATION_FIELDS:
+            raise ValueError("Use the monitor service for configuration changes.")
+        return super().bulk_update(objs, fields, batch_size)
+
+    def bulk_create(self, *args, **kwargs):
+        # Both inserts and ON CONFLICT updates would bypass save().
+        raise ValueError("Create monitors individually with validation.")
+
+
 class Monitor(models.Model):
+    objects = MonitorQuerySet.as_manager()
+
     class Status(models.TextChoices):
         UNKNOWN = "UNKNOWN"
         UP = "UP"
@@ -47,6 +77,8 @@ class Monitor(models.Model):
 
     class Meta:
         db_table = "monitors"
+        # Reverse FK add()/set() write through Django's base manager.
+        base_manager_name = "objects"
         indexes = [
             models.Index(fields=["owner"], name="idx_monitors_owner"),
             models.Index(
@@ -79,6 +111,10 @@ class Monitor(models.Model):
 
     def clean(self):
         super().clean()
+        self.validate_configuration()
+        self.validate_url()
+
+    def validate_configuration(self):
         validate_execution_config(
             http_method=self.http_method,
             interval_minutes=self.interval_minutes,
@@ -88,14 +124,28 @@ class Monitor(models.Model):
             retry_count=self.retry_count,
             retry_delay_seconds=self.retry_delay_seconds,
         )
+
+    def validate_url(self):
         try:
             validate_monitor_url(self.url)
         except ValidationError as exc:
             raise ValidationError({"url": exc}) from None
 
-    def save(self, *args, **kwargs):
-        # Django does not call clean() on insert. Keep creation checks ahead of
-        # the write, without doing DNS during later scheduling/status updates.
+    def save(self, *, force_insert=False, force_update=False, using=None, update_fields=None):
         if self._state.adding:
             self.clean()
-        return super().save(*args, **kwargs)
+            # An explicit primary key must never turn creation into an edit.
+            force_insert = True
+        else:
+            if update_fields is None or set(update_fields) - _OBSERVATION_FIELDS:
+                raise ValueError("Use the monitor service for configuration changes.")
+            if update_fields:
+                update_fields = set(update_fields) | {"updated_at"}
+        return super().save(
+            force_insert=force_insert, force_update=force_update,
+            using=using, update_fields=update_fields,
+        )
+
+    def _save_locked_changes(self, fields):
+        """Internal write for the service holding this monitor's row lock."""
+        super().save(update_fields=set(fields) | {"updated_at"})

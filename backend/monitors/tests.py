@@ -1,7 +1,7 @@
 import pytest
 from django.contrib import admin
 from django.core.exceptions import ValidationError
-from django.db import DataError, IntegrityError, connection, transaction
+from django.db import DataError, IntegrityError, connection, models, transaction
 from django.utils import timezone
 
 from .models import Monitor
@@ -10,6 +10,12 @@ from .validation import required_budget
 
 pytestmark = pytest.mark.django_db
 PUBLIC_URL = "https://8.8.8.8/health"
+
+
+def database_writes():
+    # Exercise PostgreSQL directly through Django's plain SQL compiler, bypassing
+    # the application manager's edit and bulk insert guards only in these tests.
+    return models.QuerySet(Monitor)
 
 
 @pytest.fixture
@@ -99,7 +105,7 @@ def test_sql_requires_existing_owner(owner_id):
 def test_database_rejects_invalid_update(owner, field, value, constraint):
     monitor = Monitor.objects.create(owner=owner, name="Health", url=PUBLIC_URL)
     with pytest.raises(IntegrityError) as error, transaction.atomic():
-        Monitor.objects.filter(pk=monitor.pk).update(**{field: value})
+        database_writes().filter(pk=monitor.pk).update(**{field: value})
     assert error.value.__cause__.diag.constraint_name == constraint
 
 
@@ -107,7 +113,7 @@ def test_database_rejects_invalid_update(owner, field, value, constraint):
 def test_database_enforces_lengths(owner, field, length):
     monitor = Monitor.objects.create(owner=owner, name="Health", url=PUBLIC_URL)
     with pytest.raises(DataError), transaction.atomic():
-        Monitor.objects.filter(pk=monitor.pk).update(**{field: "x" * length})
+        database_writes().filter(pk=monitor.pk).update(**{field: "x" * length})
 
 
 @pytest.mark.parametrize(
@@ -136,13 +142,13 @@ def test_budget_across_application_and_postgres(
     assert required_budget(timeout, retries, delay) == seconds
     if valid:
         monitor.full_clean()
-        Monitor.objects.bulk_create([monitor])
+        database_writes().bulk_create([monitor])
         assert Monitor.objects.filter(pk=monitor.pk).exists()
     else:
         with pytest.raises(ValidationError, match=f"require {seconds}s"):
             monitor.clean()
         with pytest.raises(IntegrityError) as error, transaction.atomic():
-            Monitor.objects.bulk_create([monitor])
+            database_writes().bulk_create([monitor])
         assert error.value.__cause__.diag.constraint_name == "chk_budget_fits_interval"
 
 
