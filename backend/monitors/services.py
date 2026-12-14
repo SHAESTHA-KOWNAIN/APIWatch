@@ -4,6 +4,8 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
+from checks import sql
+
 from .models import EDITABLE_FIELDS, EXECUTION_FIELDS, Monitor
 
 
@@ -29,6 +31,7 @@ def update_monitor(*, owner, pk, changes):
             setattr(monitor, key, changes[key])
         monitor.validate_configuration()
         if changed & EXECUTION_FIELDS:
+            sql.execute(sql.ABORT_QUEUED, pk, "CONFIG_CHANGED")
             monitor.config_version += 1
             monitor.next_check_at = timezone.now()
             changed.update({"config_version", "next_check_at"})
@@ -46,6 +49,8 @@ def set_monitor_active(*, owner, pk, active):
         if active:
             monitor.next_check_at = timezone.now()
             fields.add("next_check_at")
+        else:
+            sql.execute(sql.ABORT_QUEUED, pk, "PAUSED")
         monitor._save_locked_changes(fields)
     return monitor
 

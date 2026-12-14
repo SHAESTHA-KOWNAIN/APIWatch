@@ -1,3 +1,337 @@
-from django.test import TestCase
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from threading import Barrier
+from time import monotonic
+from unittest.mock import Mock
+from uuid import uuid4
 
-# Create your tests here.
+import httpcore
+import pytest
+from django.db import IntegrityError, connection, connections, transaction
+from django.utils import timezone
+from monitors.models import Monitor
+from monitors.services import set_monitor_active, update_monitor, delete_monitor
+from . import sql, tasks, safe_http
+from .models import CheckRun, CheckAttempt
+
+pytestmark = pytest.mark.django_db(transaction=True)
+
+
+@pytest.fixture
+def send(monkeypatch):
+    mock = Mock()
+    monkeypatch.setattr(tasks.run_check, "apply_async", mock)
+    return mock
+
+
+@pytest.fixture
+def monitor(send, django_user_model):
+    owner = django_user_model.objects.create_user(email="test@fixture.invalid")
+    return Monitor.objects.create(owner=owner, name="test", url="https://8.8.8.8")
+
+
+@pytest.fixture
+def run(monitor):
+    tasks.dispatch()
+    return CheckRun.objects.get()
+
+
+def test_commit(monitor, send):
+    with transaction.atomic():
+        tasks.dispatch()
+        tasks.dispatch()
+        assert not send.called
+    run = CheckRun.objects.get()
+    send.assert_called_once_with(
+        args=(run.pk,), soft_time_limit=50, time_limit=60, retry=False
+    )
+    assert run.scheduled_for == monitor.next_check_at
+    monitor.refresh_from_db()
+    assert monitor.next_check_at == run.scheduled_for + timedelta(minutes=5)
+    assert run.check_config == {
+        k: getattr(monitor, k)
+        for k in (
+            "url",
+            "timeout_seconds",
+            "retry_count",
+            "retry_delay_seconds",
+            "max_redirects",
+            "expected_status_codes",
+        )
+    }
+    with pytest.raises(IntegrityError):
+        run.pk = None
+        run.save()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(status="RUNNING"),
+        dict(status="UP"),
+        dict(check_config={}),
+        dict(slot_seconds=0),
+        dict(abort_reason="PAUSED"),
+        dict(status="INVALID"),
+    ],
+)
+def test_run_constraints(run, change):
+    with pytest.raises(IntegrityError):
+        CheckRun.objects.update(**change)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(attempt_number=0),
+        dict(claim_number=0),
+        dict(outcome="FAILURE"),
+        dict(response_time_ms=-1),
+    ],
+)
+def test_attempt_constraints(run, change):
+    with pytest.raises(IntegrityError):
+        CheckAttempt.objects.create(
+            check_run=run, **({"attempt_number": 1, "claim_number": 1} | change)
+        )
+
+
+def test_fenced(run):
+    token = uuid4()
+    assert tasks.claim(run.pk, token, 70)
+    run.refresh_from_db()
+    assert run.lease_expires_at - run.started_at == timedelta(seconds=70)
+    assert not tasks.claim(run.pk, uuid4(), 70)
+    assert not sql.execute(sql.ATTEMPT_INSERT, run.pk, uuid4(), 1)
+    attempt = sql.execute(sql.ATTEMPT_INSERT, run.pk, token, 1)[0][0]
+    tasks.finish(run, uuid4(), attempt, 200, 1, None)
+    assert not sql.execute(
+        sql.ATTEMPT_FINISH, attempt, uuid4(), "SUCCESS", 200, 1, None, None
+    )
+    assert CheckAttempt.objects.get().outcome == "IN_PROGRESS"
+    with connection.cursor() as c:
+        c.execute("DELETE FROM monitors WHERE id=%s", [run.monitor_id])
+    assert not CheckAttempt.objects.exists() and not CheckRun.objects.exists()
+
+
+def independent(fn):
+    try:
+        return fn()
+    finally:
+        connections.close_all()
+
+
+def test_race(monitor):
+    with ThreadPoolExecutor(2) as pool:
+        for fn in (
+            tasks.dispatch,
+            lambda: tasks.claim(CheckRun.objects.get().pk, uuid4(), 70),
+        ):
+            gate = Barrier(2, timeout=5)
+
+            def compete():
+                gate.wait()
+                return fn()
+
+            futures = [pool.submit(independent, compete) for _ in range(2)]
+            results = [f.result(timeout=10) for f in futures]
+            assert CheckRun.objects.count() == 1
+        assert sorted(results) == [False, True]
+
+
+def test_sibling_race(run):
+    Monitor.objects.update(next_check_at=timezone.now())
+    tasks.dispatch()
+    sibling = CheckRun.objects.exclude(pk=run.pk).get()
+
+    def contender():
+        with connection.cursor() as c:
+            c.execute("SET lock_timeout='5s'")
+        assert not tasks.claim(sibling.pk, uuid4(), 70)
+        return CheckRun.objects.get(pk=sibling.pk).status
+
+    with ThreadPoolExecutor(1) as pool:
+        with transaction.atomic():
+            assert tasks.claim(run.pk, uuid4(), 70)
+            future = pool.submit(independent, contender)
+            end = monotonic() + 4
+            with connection.cursor() as c:
+                while True:
+                    c.execute(
+                        "SELECT EXISTS(SELECT FROM pg_locks WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid)))"
+                    )
+                    if c.fetchone()[0]:
+                        break
+                    assert monotonic() < end
+        assert future.result(timeout=8) == "QUEUED"
+    assert not tasks.claim(sibling.pk, uuid4(), 70)
+
+
+@pytest.mark.parametrize(
+    "changes,reason",
+    [
+        (None, "PAUSED"),
+        ({"timeout_seconds": 11}, "CONFIG_CHANGED"),
+        ({"timeout_seconds": 10}, None),
+        ({"name": "other"}, None),
+        ({"interval_minutes": 10}, None),
+    ],
+)
+def test_edits(run, monitor, changes, reason):
+    if changes is None:
+        set_monitor_active(owner=monitor.owner, pk=monitor.pk, active=False)
+    else:
+        update_monitor(owner=monitor.owner, pk=monitor.pk, changes=changes)
+    run.refresh_from_db()
+    assert run.abort_reason == reason
+    assert run.status == ("ABORTED" if reason else "QUEUED")
+
+
+@pytest.mark.parametrize(
+    "action,expected",
+    [
+        ("ok", "UP"),
+        ("error", "DOWN"),
+        ("edit", "ABORTED"),
+        ("pause", "UP"),
+        ("delete", None),
+    ],
+)
+def test_worker(run, monitor, monkeypatch, action, expected):
+    def observe(config):
+        assert config == run.check_config
+        assert CheckAttempt.objects.get().outcome == "IN_PROGRESS"
+        assert not connection.in_atomic_block
+        args = dict(owner=monitor.owner, pk=monitor.pk)
+        if action == "edit":
+            update_monitor(**args, changes={"timeout_seconds": 12})
+        if action == "pause":
+            set_monitor_active(**args, active=False)
+        if action == "delete":
+            delete_monitor(**args)
+        return (500 if action == "error" else 204), None
+
+    mock = Mock(side_effect=observe)
+    monkeypatch.setattr(safe_http, "observe", mock)
+    tasks.run_check(run.pk)
+    tasks.run_check(run.pk)
+    mock.assert_called_once()
+    if not expected:
+        assert not CheckRun.objects.exists() and not CheckAttempt.objects.exists()
+        return
+    run.refresh_from_db()
+    assert run.status == expected
+    assert CheckAttempt.objects.get().error_type == (
+        "HTTP_STATUS" if expected == "DOWN" else None
+    )
+    if action == "pause":
+        monitor.refresh_from_db()
+        assert monitor.current_status == "UNKNOWN" and monitor.last_checked_at is None
+    if action == "edit":
+        assert run.abort_reason == "CONFIG_CHANGED"
+
+
+def test_sweep(monitor, send):
+    send.side_effect = OSError()
+    tasks.dispatch()
+    run = CheckRun.objects.get(status="QUEUED")
+    CheckRun.objects.update(queued_at=timezone.now() - timedelta(seconds=80))
+    tasks.sweep()
+    tasks.sweep()
+    assert send.call_count == 2
+    CheckRun.objects.update(scheduled_for=timezone.now() - timedelta(hours=1))
+    tasks.sweep()
+    assert CheckRun.objects.get().abort_reason == "NEVER_STARTED"
+
+
+def test_live(run, send):
+    assert tasks.claim(run.pk, uuid4(), 70)
+    CheckRun.objects.update(scheduled_for=timezone.now() - timedelta(hours=1))
+    tasks.sweep()
+    assert CheckRun.objects.get().status == "RUNNING"
+    CheckRun.objects.update(lease_expires_at=timezone.now() - timedelta(seconds=1))
+    tasks.sweep()
+    assert CheckRun.objects.get().abort_reason == "WORKER_LOST"
+    assert send.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "addresses,error",
+    [
+        (["127.0.0.1"], "BLOCKED_URL"),
+        (["8.8.8.8", "::1"], "BLOCKED_URL"),
+        ([], "DNS_ERROR"),
+        (["8.8.8.8"], "TIMEOUT"),
+    ],
+)
+def test_transport(monkeypatch, addresses, error):
+    monkeypatch.setattr(safe_http.ssrf, "resolve_addresses", lambda *args: addresses)
+    dial = Mock(side_effect=httpcore.ConnectTimeout())
+    monkeypatch.setattr(safe_http.SafeBackend, "_connect_ip", dial)
+    assert safe_http.observe(
+        dict(url="https://fixture.example", timeout_seconds=2, max_redirects=1)
+    ) == (None, error)
+    if error == "TIMEOUT":
+        assert dial.call_args.args[:2] == ("8.8.8.8", 443)
+    else:
+        dial.assert_not_called()
+
+
+def test_tls(monkeypatch):
+    raw = Mock()
+    monkeypatch.setattr(safe_http.SafeBackend, "_connect_ip", Mock(return_value=raw))
+    backend = safe_http.SafeBackend(lambda *_: ["8.8.8.8"], monotonic() + 3)
+    backend.connect_tcp("fixture.example", 443).start_tls(None, "fixture.example")
+    assert raw.start_tls.call_args.args[1] == "fixture.example"
+
+
+@pytest.mark.parametrize(
+    "limit,location,result",
+    [
+        (0, b"/next", (302, None)),
+        (1, b"/next", (204, None)),
+        (1, b"http://127.0.0.1", (None, "BLOCKED_URL")),
+        (1, b"file:///invalid", (None, "BLOCKED_URL")),
+    ],
+)
+def test_redirects(monkeypatch, limit, location, result):
+    def stream(response):
+        sock = Mock()
+        sock.get_extra_info.return_value = None
+        sock.read.return_value = response
+        return sock
+
+    dial = Mock(
+        side_effect=[
+            stream(b"HTTP/1.1 302 Found\r\nLocation: " + location + b"\r\n\r\n"),
+            stream(b"HTTP/1.1 204 No Content\r\n\r\n"),
+        ]
+    )
+    monkeypatch.setattr(safe_http.SafeBackend, "_connect_ip", dial)
+    assert (
+        safe_http.observe(
+            dict(url="http://8.8.8.8/", timeout_seconds=2, max_redirects=limit)
+        )
+        == result
+    )
+    assert dial.call_count == (2 if result[0] == 204 else 1)
+
+
+def test_expired_lease_deferred(run, send):
+    assert tasks.claim(run.pk, uuid4(), 70)
+    CheckRun.objects.update(lease_expires_at=timezone.now() - timedelta(seconds=1))
+    tasks.sweep()
+    tasks.run_check(run.pk)
+    run.refresh_from_db()
+    assert (
+        run.status == "RUNNING"
+        and run.claim_count == 1
+        and run.last_enqueued_at is None
+    )
+    assert send.call_count == 1
+
+
+def test_only_expected_race_handled(monkeypatch):
+    monkeypatch.setattr(sql, "execute", Mock(side_effect=IntegrityError()))
+    with pytest.raises(IntegrityError):
+        tasks.claim(1, uuid4(), 70)
