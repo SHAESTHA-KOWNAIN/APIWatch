@@ -47,11 +47,18 @@ SET status = 'RUNNING',
     claim_count = c.claim_count + 1
 WHERE c.id = %(1)s
   AND now() < c.scheduled_for + c.slot_seconds * interval '1 second'
-  AND c.status = 'QUEUED'  -- Initial claims only until Stage 3b
+  AND (c.status = 'QUEUED'
+       OR (c.status = 'RUNNING' AND c.claim_count < 3 AND c.lease_expires_at < now()))
   AND NOT EXISTS (SELECT 1 FROM check_runs o
                   WHERE o.monitor_id = c.monitor_id AND o.region = c.region
                     AND o.status = 'RUNNING' AND o.id <> c.id)
 RETURNING c.claim_count;
+"""
+
+ABANDON_ON_CLAIM = """
+UPDATE check_attempts
+SET outcome = 'ABANDONED', finished_at = now(), error_type = 'WORKER_LOST'
+WHERE check_run_id = %(1)s AND outcome = 'IN_PROGRESS';
 """
 
 ATTEMPT_INSERT = """
@@ -145,7 +152,8 @@ WHERE id IN (
     WHERE (status = 'QUEUED'
            AND COALESCE(last_enqueued_at, queued_at)
                < now() - LEAST(120, slot_seconds / 4) * interval '1 second')
-       -- Stage 3b adds expired-lease publication with resume support.
+       OR (status = 'RUNNING' AND lease_expires_at < now()
+           AND COALESCE(last_enqueued_at, '-infinity'::timestamptz) < lease_expires_at)
     ORDER BY id
     LIMIT 500
     FOR UPDATE SKIP LOCKED
@@ -159,4 +167,4 @@ def execute(statement, *args):
         cursor.execute(
             statement, {str(i): value for i, value in enumerate(args, 1)} or None
         )
-        return cursor.fetchall()
+        return cursor.fetchall() if cursor.description else []

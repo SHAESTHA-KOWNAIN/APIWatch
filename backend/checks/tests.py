@@ -317,21 +317,238 @@ def test_redirects(monkeypatch, limit, location, result):
     assert dial.call_count == (2 if result[0] == 204 else 1)
 
 
-def test_expired_lease_deferred(run, send):
+def test_expired_lease_recovery(run, send, monkeypatch):
     assert tasks.claim(run.pk, uuid4(), 70)
-    CheckRun.objects.update(lease_expires_at=timezone.now() - timedelta(seconds=1))
+    expire(run)
     tasks.sweep()
+    tasks.sweep()
+    assert send.call_count == 2
+    run.refresh_from_db()
+    assert run.status == "RUNNING" and run.claim_count == 1 and run.last_enqueued_at
+    monkeypatch.setattr(safe_http, "observe", lambda config: (204, None))
     tasks.run_check(run.pk)
     run.refresh_from_db()
-    assert (
-        run.status == "RUNNING"
-        and run.claim_count == 1
-        and run.last_enqueued_at is None
-    )
-    assert send.call_count == 1
+    assert run.status == "UP" and run.claim_count == 2
 
 
 def test_only_expected_race_handled(monkeypatch):
     monkeypatch.setattr(sql, "execute", Mock(side_effect=IntegrityError()))
     with pytest.raises(IntegrityError):
         tasks.claim(1, uuid4(), 70)
+
+
+def expire(run):
+    CheckRun.objects.filter(pk=run.pk).update(
+        lease_expires_at=timezone.now() - timedelta(seconds=1)
+    )
+
+
+def interrupted(run):
+    token = uuid4()
+    assert tasks.claim(run.pk, token, 70)
+    attempt = sql.execute(sql.ATTEMPT_INSERT, run.pk, token, 1)[0][0]
+    expire(run)
+    return token, attempt
+
+
+def test_transfer(run):
+    old, a = interrupted(run)
+    token = uuid4()
+    assert tasks.claim(run.pk, token, 70)
+    assert not tasks.claim(run.pk, uuid4(), 70)
+    current = CheckRun.objects.get()
+    assert (
+        current.check_config == run.check_config
+        and current.config_version == run.config_version
+    )
+    assert current.lease_token == token != old and current.claim_count == 2
+    assert not sql.execute(sql.ATTEMPT_INSERT, run.pk, old, 2)
+    assert not sql.execute(sql.ATTEMPT_FINISH, a, old, "SUCCESS", 204, 1, None, None)
+    assert not sql.execute(sql.ABORT_RUN, run.pk, old, "TIME_LIMIT")
+    b = sql.execute(sql.ATTEMPT_INSERT, run.pk, token, 2)[0][0]
+    tasks.finish(run, old, b, 204, 1, None)
+    assert CheckAttempt.objects.get(pk=b).outcome == "IN_PROGRESS"
+    tasks.finish(run, token, b, 204, 1, None)
+    assert CheckRun.objects.get().status == "UP"
+    assert list(
+        CheckAttempt.objects.order_by("pk").values_list("outcome", "error_type")
+    ) == [("ABANDONED", "WORKER_LOST"), ("SUCCESS", None)]
+
+
+def test_atomic_transfer(run, monkeypatch):
+    old, _ = interrupted(run)
+    original = sql.execute
+
+    def fail(statement, *args):
+        rows = original(statement, *args)
+        if statement == sql.ABANDON_ON_CLAIM:
+            raise IntegrityError()
+        return rows
+
+    monkeypatch.setattr(sql, "execute", fail)
+    with pytest.raises(IntegrityError):
+        tasks.claim(run.pk, uuid4(), 70)
+    assert CheckRun.objects.get().lease_token == old
+    assert CheckAttempt.objects.get().outcome == "IN_PROGRESS"
+
+
+@pytest.mark.parametrize(
+    "n,success,expected,seconds",
+    [(1, True, "UP", 55), (3, False, "DOWN", 30), (1, False, "UP", 55)],
+)
+def test_remaining(run, send, monkeypatch, n, success, expected, seconds):
+    token = uuid4()
+    assert tasks.claim(run.pk, token, 70)
+    for i in range(1, n + 1):
+        a = sql.execute(sql.ATTEMPT_INSERT, run.pk, token, i)[0][0]
+        sql.execute(
+            sql.ATTEMPT_FINISH,
+            a,
+            token,
+            "SUCCESS" if success else "FAILURE",
+            204 if success else 503,
+            4,
+            None if success else "HTTP_STATUS",
+            None,
+        )
+    before = list(CheckAttempt.objects.order_by("pk").values())
+    expire(run)
+    tasks.sweep()
+    send.assert_called_with(
+        args=(run.pk,),
+        soft_time_limit=seconds - 20,
+        time_limit=seconds - 10,
+        retry=False,
+    )
+    observe = Mock(return_value=(204, None))
+    monkeypatch.setattr(safe_http, "observe", observe)
+    tasks.run_check(run.pk)
+    assert observe.call_count == int(not success and n < 3)
+    assert CheckRun.objects.get().status == expected
+    assert list(CheckAttempt.objects.order_by("pk").values())[:n] == before
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_exhaustion(run, closed):
+    interrupted(run)
+    if closed:
+        CheckRun.objects.update(scheduled_for=timezone.now() - timedelta(hours=1))
+    else:
+        for number in (2, 3):
+            token = uuid4()
+            assert tasks.claim(run.pk, token, 70)
+            sql.execute(sql.ATTEMPT_INSERT, run.pk, token, number)
+            expire(run)
+    assert not tasks.claim(run.pk, uuid4(), 70)
+    tasks.sweep()
+    assert CheckRun.objects.get().abort_reason == "WORKER_LOST"
+    assert not CheckAttempt.objects.exclude(
+        outcome="ABANDONED", error_type="WORKER_LOST"
+    ).exists()
+
+
+def test_repeat_expiry_and_broker_loss(run, send):
+    interrupted(run)
+    tasks.sweep()
+    assert tasks.claim(run.pk, uuid4(), 70)
+    # Model passage of the full second lease relative to the previous publication.
+    CheckRun.objects.update(last_enqueued_at=timezone.now() - timedelta(minutes=2))
+    expire(run)
+    send.side_effect = OSError()
+    tasks.sweep()
+    tasks.sweep()
+    assert send.call_count == 3
+    assert CheckRun.objects.get().status == "RUNNING"
+    CheckRun.objects.update(scheduled_for=timezone.now() - timedelta(hours=1))
+    tasks.sweep()
+    assert CheckRun.objects.get().abort_reason == "WORKER_LOST"
+
+
+@pytest.mark.parametrize("scenario", ["claim", "sweep", "both"])
+def test_recovery_races(run, send, scenario):
+    interrupted(run)
+    gate = Barrier(2, timeout=5)
+
+    def compete(sweep):
+        with connection.cursor() as c:
+            c.execute("SET statement_timeout='5s'")
+            pid = connection.connection.info.backend_pid
+        gate.wait()
+        return pid, tasks.sweep() if sweep else tasks.claim(run.pk, uuid4(), 70)
+
+    with ThreadPoolExecutor(2) as pool:
+        futures = [
+            pool.submit(independent, lambda sweep=s: compete(sweep))
+            for s in (scenario != "claim", scenario == "sweep")
+        ]
+        results = [f.result(timeout=12) for f in futures]
+    assert len({p for p, _ in results}) == 2
+    if scenario == "sweep":
+        assert send.call_count == 2 and CheckRun.objects.get().claim_count == 1
+    else:
+        assert sum(bool(won) for _, won in results) == 1
+        assert CheckRun.objects.get().claim_count == 2
+        assert CheckAttempt.objects.get().outcome == "ABANDONED"
+
+
+@pytest.mark.parametrize(
+    "mode", ["before", "network", "lost", "deleted", "cleanup_failure"]
+)
+def test_timeout(run, mode, monkeypatch):
+    if mode == "before":
+        assert tasks.claim(run.pk, uuid4(), 70)
+        monkeypatch.setattr(
+            tasks, "claim", Mock(side_effect=tasks.SoftTimeLimitExceeded())
+        )
+
+    def timeout(*args):
+        if mode == "lost":
+            expire(run)
+            assert tasks.claim(run.pk, uuid4(), 70)
+        if mode == "deleted":
+            Monitor.objects.all().delete()
+        if mode == "cleanup_failure":
+            monkeypatch.setattr(sql, "execute", Mock(side_effect=tasks.DatabaseError()))
+        raise tasks.SoftTimeLimitExceeded()
+
+    monkeypatch.setattr(safe_http.SafeBackend, "_connect_ip", timeout)
+    tasks.run_check(run.pk)
+    if mode == "deleted":
+        assert not CheckRun.objects.exists()
+        return
+    run.refresh_from_db()
+    if mode == "network":
+        assert run.status == "ABORTED" and run.abort_reason == "TIME_LIMIT"
+        assert CheckAttempt.objects.get(outcome="ABANDONED").error_type == "TIME_LIMIT"
+    else:
+        assert run.status == "RUNNING" and run.claim_count == (
+            2 if mode == "lost" else 1
+        )
+    assert Monitor.objects.get().current_status == "UNKNOWN"
+
+
+def test_delayed_delivery_preserves_hard_margin(run, monkeypatch):
+    old = uuid4()
+    assert tasks.claim(run.pk, old, 70)
+    a = sql.execute(sql.ATTEMPT_INSERT, run.pk, old, 1)[0][0]
+    sql.execute(sql.ATTEMPT_FINISH, a, old, "FAILURE", 503, 1, "HTTP_STATUS", None)
+    expire(run)
+    monkeypatch.setattr(tasks, "current_task", Mock(request=Mock(timelimit=(60, 50))))
+    monkeypatch.setattr(safe_http, "observe", lambda config: (204, None))
+    start = timezone.now()
+    tasks.run_check(run.pk)
+    run.refresh_from_db()
+    assert run.lease_expires_at > start + timedelta(seconds=69)
+    assert run.status == "UP"
+
+
+def test_exhausted_failure_is_determinate_without_error_label(run, monkeypatch):
+    old = uuid4()
+    assert tasks.claim(run.pk, old, 70)
+    for n in range(1, 4):
+        a = sql.execute(sql.ATTEMPT_INSERT, run.pk, old, n)[0][0]
+        sql.execute(sql.ATTEMPT_FINISH, a, old, "FAILURE", 503, 1, None, None)
+    expire(run)
+    monkeypatch.setattr(safe_http, "observe", Mock(side_effect=AssertionError))
+    tasks.run_check(run.pk)
+    assert CheckRun.objects.get().status == "DOWN"
