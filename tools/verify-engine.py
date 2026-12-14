@@ -1,6 +1,10 @@
-"""Stage 3a by default. Use --recovery for Stage 3b. Run with WSL backend Python and local Compose services."""
+"""Use --recovery for Stage 3b or --security for Stage 3c. Run with WSL backend Python and local Compose services."""
 
 import os
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from contextlib import contextmanager
+import dns.resolver
 import json
 import signal
 from celery import current_task, signals
@@ -21,6 +25,10 @@ from psycopg import sql
 backend = Path(__file__).resolve().parents[1] / "backend"
 sys.path.insert(0, str(backend))
 os.environ["DJANGO_SETTINGS_MODULE"] = "config.settings"
+if sys.argv[1:] == ["--security"]:
+    os.environ["VERIFY_SECURITY"] = "1"
+    sys.argv.pop()
+security = os.getenv("VERIFY_SECURITY") == "1"
 if sys.argv[1:] == ["--recovery"]:
     os.environ["VERIFY_RECOVERY"] = "1"
     sys.argv.pop()
@@ -200,6 +208,100 @@ def verify_recovery(worker, tmp, owner):
     )
 
 
+# Simulate DNS changes after creation. Only the worker sees the changed answers.
+CASES = {
+    "relative": (204, None),
+    "failure": (503, "HTTP_STATUS"),
+    "dns": (None, "DNS_ERROR"),
+    "blocked": (None, "BLOCKED_URL"),
+    "redirect": (None, "BLOCKED_URL"),
+    "slow": (None, "TIMEOUT"),
+}
+
+
+def answers(host, remaining):
+    if host == "dns.example":
+        raise dns.resolver.NXDOMAIN
+    if host == "blocked.example":
+        return ["8.8.8.8", "::1"]
+    if host != "public.example":
+        raise AssertionError("Unexpected lookup")
+    return ["8.8.8.8"]
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        assert self.headers["Host"] == "public.example"
+        path = self.path.split("?")[0]
+        if path == "/slow":
+            try:
+                for byte in b"HTTP/1.1 200 OK\r\n\r\n":
+                    self.connection.sendall(bytes([byte]))
+                    time.sleep(0.11)
+            except OSError:
+                pass
+            return
+        if path in ("/relative", "/redirect"):
+            self.send_response(302)
+            self.send_header(
+                "Location",
+                "/final"
+                if path == "/relative"
+                else "http://blocked.example/?private=fixture",
+            )
+        else:
+            self.send_response(204 if path == "/final" else 503)
+        self.end_headers()
+
+
+@contextmanager
+def fixture_server():
+    if not security:
+        yield
+        return
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        os.environ["VERIFY_PORT"] = str(server.server_port)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            server.shutdown()
+            thread.join(3)
+            assert not thread.is_alive()
+
+
+def verify_security():
+    for run in CheckRun.objects.select_related("monitor"):
+        case = run.monitor.name
+        code, error = CASES[case]
+        attempt = CheckAttempt.objects.get(check_run=run)
+        assert (
+            run.check_config["url"] == run.monitor.url
+            and run.config_version == run.monitor.config_version
+        )
+        assert (
+            run.status == ("DOWN" if error else "UP")
+            and run.claim_count == attempt.claim_number == 1
+        )
+        assert attempt.outcome == ("FAILURE" if error else "SUCCESS")
+        assert (
+            run.error_type == attempt.error_type == error
+            and run.status_code == attempt.status_code == code
+        )
+        assert attempt.error_message is None
+        if case == "slow":
+            assert 950 <= attempt.response_time_ms < 1800
+        print(case, run.status, code, error, attempt.response_time_ms, flush=True)
+    print("PASS Stage 3c production transport and persisted outcomes", flush=True)
+
+
+original_dial = safe_http.SafeBackend._connect_ip
+
+
 class FixtureStream:
     def write(self, buffer, timeout=None):
         if buffer and buffer.startswith(b"GET"):
@@ -222,6 +324,8 @@ def fixture_dial(self, ip, port, *args):
             cursor.execute("SHOW " + name)
             assert cursor.fetchone()[0] == "5s"
     print("Validated IP, fixture stream, 5s database timeouts", flush=True)
+    if security:
+        return original_dial(self, "127.0.0.1", int(os.environ["VERIFY_PORT"]), *args)
     if recovery:
         run = CheckRun.objects.get(pk=current_task.request.args[0])
         if run.claim_count == 1:
@@ -251,13 +355,25 @@ def trial():
             timeout_seconds=1,
             retry_count=0,
         )
-    for name in () if recovery else ("lost", "scheduled"):
+    if security:
+        safe_http.ssrf.resolve_addresses = lambda *_: ["8.8.8.8"]
+        for case in CASES:
+            host = case if case in ("dns", "blocked") else "public"
+            Monitor.objects.create(
+                owner=owner,
+                name=case,
+                url=f"http://{host}.example/{case}?private=fixture",
+                expected_status_codes="204",
+                timeout_seconds=1,
+                retry_count=0,
+            )
+    for name in () if recovery or security else ("lost", "scheduled"):
         Monitor.objects.create(owner=owner, name=name, url="http://8.8.8.8/")
         if name == "lost":
             queries.execute(queries.DISPATCH)
             CheckRun.objects.update(queued_at=timezone.now() - timedelta(minutes=2))
     processes = []
-    with tempfile.TemporaryDirectory() as tmp:
+    with fixture_server(), tempfile.TemporaryDirectory() as tmp:
         try:
             for mode in ("worker", "beat"):
                 processes.append(
@@ -272,6 +388,13 @@ def trial():
             end = time.monotonic() + 65
             while time.monotonic() < end:
                 assert all(p.poll() is None for p in processes)
+                if security:
+                    if CheckRun.objects.filter(
+                        status__in=["UP", "DOWN"]
+                    ).count() == len(CASES):
+                        return verify_security()
+                    time.sleep(0.25)
+                    continue
                 if CheckRun.objects.filter(status="UP", claim_count=1).count() == 2:
                     assert (
                         CheckAttempt.objects.filter(
@@ -299,6 +422,8 @@ def trial():
                 except subprocess.TimeoutExpired:
                     p.kill()
                     p.wait(timeout=5)
+            if any(p.returncode not in (0, -signal.SIGTERM) for p in processes):
+                raise RuntimeError("Abnormal verifier shutdown")
 
 
 def cleanup(admin, broker, namespace):
@@ -309,7 +434,8 @@ def cleanup(admin, broker, namespace):
         pattern = namespace + ":*"
         for k in broker.scan_iter(match=pattern):
             broker.delete(k)
-        assert not list(broker.scan_iter(match=pattern))
+        if list(broker.scan_iter(match=pattern)):
+            raise RuntimeError("Verification namespace still present")
 
 
 def main():
@@ -337,7 +463,8 @@ def main():
             )
         finally:
             cleanup(admin, broker, key)
-            assert fingerprint(admin) == before
+            if fingerprint(admin) != before:
+                raise RuntimeError("Development fingerprint changed")
             print(
                 "Removed disposable database and broker namespace, development fingerprints unchanged"
             )
@@ -348,6 +475,8 @@ if not child:
 elif sys.argv[1] == "trial":
     trial()
 elif sys.argv[1] == "worker":
+    if security:
+        safe_http.ssrf.resolve_addresses = answers
     safe_http.SafeBackend._connect_ip = fixture_dial
     app.worker_main(
         [

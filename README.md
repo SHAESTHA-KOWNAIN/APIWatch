@@ -128,6 +128,39 @@ Get-Content .github/workflows/ci.yml | docker run --rm -i rhysd/actionlint:1.7.1
 
 After pushing, open the repository's **Actions** tab and select the **CI** run for the pushed commit. Check the **Backend** and **Frontend** jobs separately.
 
+## Phase 3 monitoring engine
+
+PostgreSQL owns schedules, execution snapshots, claims and attempt outcomes. Redis carries task IDs. The Celery prefork worker performs one GET attempt per execution, with DNS and IP checks on every hop. Beat dispatches every 15 seconds and sweeps every 30 seconds. Monitor health transitions, incident decisions and the retry loop are deferred to Phase 4.
+
+For local acceptance, start services from PowerShell at the repository root.
+
+```powershell
+docker compose up -d --wait postgres redis
+docker compose ps
+```
+
+Run in Ubuntu WSL with the existing backend environment and OpenSSL. Leave development writes idle during fingerprint checks.
+
+```bash
+cd /mnt/c/Users/minha/Projects/APIWatch/backend
+source ~/.venvs/apiwatch/bin/activate
+python manage.py migrate --check
+python -m pytest -q checks/test_safe_http.py
+python -u ../tools/verify-engine.py
+python -u ../tools/verify-engine.py --recovery
+python -u ../tools/verify-engine.py --security
+```
+
+Each verifier starts and stops its own Beat and prefork processes, creates a disposable PostgreSQL database and uses a unique Redis namespace in database 14. Expect two successful runs, then a real disposable child crash with natural lease recovery and soft timeout, then six security outcomes. The last mode exercises production HTTP over a controlled loopback server after checking the public dial argument. DNS wire and TLS certificate checks run in pytest. Do not manually signal workers.
+
+Check for leftovers from PowerShell. The scan should be empty. A Redis restart from an older snapshot can restore transient binding keys. Investigate ownership before removing any keys.
+
+```powershell
+docker compose exec -T redis redis-cli -n 14 --scan --pattern 'apiwatch_verify_*'
+```
+
+For intentional live monitoring only, configure `CELERY_BROKER_URL` (default `redis://127.0.0.1:6379/0`) and `CELERY_TASK_DEFAULT_QUEUE` (default `apiwatch`) consistently. After migrations, run `celery -A config worker --pool=prefork -l INFO` and one `celery -A config beat -l INFO --schedule /tmp/apiwatch-beat` in separate activated backend terminals. These commands schedule existing monitors and contact their targets. Keep them off during isolated acceptance. Stop Beat first and then the worker with Ctrl+C.
+
 ## Development Principles
 
 - Follow APIWatch v1.2.1 as the source of truth.
