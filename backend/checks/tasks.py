@@ -2,6 +2,7 @@
 
 import logging
 import time
+from time import sleep
 from uuid import uuid4
 
 from celery import current_task, shared_task
@@ -18,25 +19,30 @@ from .models import CheckRun, CheckAttempt
 logger = logging.getLogger(__name__)
 
 
-def lease(config, completed=0):
+def lease(config, completed=0, succeeded=False):
     remaining = config["retry_count"] + 1 - completed
-    if remaining <= 0:
+    if succeeded or remaining <= 0:
         return 30  # Finalization only. No negative delay for an empty loop.
     return required_budget(
         config["timeout_seconds"], remaining - 1, config["retry_delay_seconds"]
     )
 
 
-def publish(ids):
-    runs = CheckRun.objects.filter(
-        pk__in=ids, status__in=("QUEUED", "RUNNING")
-    ).annotate(
+def pending_runs():
+    return CheckRun.objects.filter(status__in=("QUEUED", "RUNNING")).annotate(
         completed=Count(
             "checkattempt", filter=Q(checkattempt__outcome__in=("SUCCESS", "FAILURE"))
-        )
+        ),
+        successes=Count("checkattempt", filter=Q(checkattempt__outcome="SUCCESS")),
     )
-    for pk, config, completed in runs.values_list("pk", "check_config", "completed"):
-        seconds = lease(config, completed)
+
+
+def publish(ids):
+    runs = pending_runs().filter(pk__in=ids)
+    for pk, config, completed, successes in runs.values_list(
+        "pk", "check_config", "completed", "successes"
+    ):
+        seconds = lease(config, completed, successes > 0)
         try:
             run_check.apply_async(
                 args=(pk,),
@@ -110,28 +116,19 @@ def finish(run, token, attempt, code, elapsed, error, *, recorded_outcome=None):
     )
     if not active:
         return
-    # Incident-derived monitor cache updates and retries belong to Phase 4.
+    # Batch B adds incident decisions and monitor health updates here.
 
 
-def execute_once(run, token):
-    # Serialize attempt creation with takeover, even if an old process wakes late.
-    with transaction.atomic():
-        if not sql.execute(sql.LOCK_RUN, run.pk, token):
-            return
-        history = list(
-            CheckAttempt.objects.filter(check_run=run).order_by("attempt_number")
-        )
-        completed = [a for a in history if a.outcome in ("SUCCESS", "FAILURE")]
-        success = next((a for a in completed if a.outcome == "SUCCESS"), None)
-        if success or len(completed) >= run.check_config["retry_count"] + 1:
-            result = success or completed[-1]
-        else:
-            result = None
-            number = history[-1].attempt_number + 1 if history else 1
-            rows = sql.execute(sql.ATTEMPT_INSERT, run.pk, token, number)
-            if not rows:
-                return
-    if result:
+def execute_attempts(run, token):
+    config = run.check_config
+    history = list(
+        CheckAttempt.objects.filter(check_run=run).order_by("attempt_number")
+    )
+    completed = [a for a in history if a.outcome in ("SUCCESS", "FAILURE")]
+    success = next((a for a in completed if a.outcome == "SUCCESS"), None)
+    remaining = config["retry_count"] + 1 - len(completed)
+    if success or remaining <= 0:
+        result = success or completed[-1]
         finish(
             run,
             token,
@@ -142,33 +139,62 @@ def execute_once(run, token):
             recorded_outcome=result.outcome,
         )
         return
-    start = time.monotonic()
-    code, error = safe_http.observe(run.check_config)
-    elapsed = round((time.monotonic() - start) * 1000)
-    if not error and code not in parse_expected_status_codes(
-        run.check_config["expected_status_codes"]
-    ):
-        error = "HTTP_STATUS"
-    finish(run, token, rows[0][0], code, elapsed, error)
+
+    expected = parse_expected_status_codes(config["expected_status_codes"])
+    number = history[-1].attempt_number + 1 if history else 1
+    while remaining:
+        # Serialize each write with takeover. HTTP and delay run outside both locks.
+        with transaction.atomic():
+            if not sql.execute(sql.LOCK_RUN, run.pk, token):
+                return
+            rows = sql.execute(sql.ATTEMPT_INSERT, run.pk, token, number)
+            if not rows:
+                return
+        attempt = rows[0][0]
+        start = time.monotonic()
+        code, error = safe_http.observe(config)
+        elapsed = round((time.monotonic() - start) * 1000)
+        if not error and code not in expected:
+            error = "HTTP_STATUS"
+        remaining -= 1
+        if not error or not remaining:
+            finish(run, token, attempt, code, elapsed, error)
+            return
+
+        with transaction.atomic():
+            if not sql.execute(sql.LOCK_RUN, run.pk, token):
+                return
+            if not sql.execute(
+                sql.ATTEMPT_FINISH,
+                attempt,
+                token,
+                "FAILURE",
+                code,
+                elapsed,
+                error,
+                None,
+            ):
+                return
+        number += 1
+        # Only between attempts in this claim. Resume has no initial delay.
+        if config["retry_delay_seconds"]:
+            sleep(config["retry_delay_seconds"])
 
 
 @shared_task
 def run_check(pk):
     token = uuid4()
     try:
-        run = CheckRun.objects.filter(pk=pk, status__in=("QUEUED", "RUNNING")).first()
+        run = pending_runs().filter(pk=pk).first()
         if not run:
             return
-        completed = CheckAttempt.objects.filter(
-            check_run=run, outcome__in=("SUCCESS", "FAILURE")
-        ).count()
-        seconds = lease(run.check_config, completed)
+        seconds = lease(run.check_config, run.completed, run.successes > 0)
         # A delayed duplicate may carry an earlier, longer per-call hard limit.
         hard, _ = current_task.request.timelimit or (None, None)
         if hard:
             seconds = max(seconds, hard + 10)
         if claim(pk, token, seconds):
-            execute_once(run, token)
+            execute_attempts(run, token)
     except SoftTimeLimitExceeded:
         # The signal may arrive just after COMMIT. Only our fresh token can match.
         try:

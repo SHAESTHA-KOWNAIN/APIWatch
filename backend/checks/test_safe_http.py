@@ -501,6 +501,7 @@ def test_recording(fixture, django_user_model, mode, expected, caplog):
         name="test",
         url=url + "/?secret=sensitive-value",
         expected_status_codes="204",
+        retry_count=0,
         max_redirects=1,
     )
     if mode == "redirect":

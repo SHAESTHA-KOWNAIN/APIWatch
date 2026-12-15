@@ -197,7 +197,11 @@ def test_edits(run, monitor, changes, reason):
         ("delete", None),
     ],
 )
-def test_worker(run, monitor, monkeypatch, action, expected):
+def test_worker(monitor, monkeypatch, action, expected):
+    update_monitor(owner=monitor.owner, pk=monitor.pk, changes={"retry_count": 0})
+    tasks.dispatch()
+    run = CheckRun.objects.get()
+
     def observe(config):
         assert config == run.check_config
         assert CheckAttempt.objects.get().outcome == "IN_PROGRESS"
@@ -394,7 +398,7 @@ def test_atomic_transfer(run, monkeypatch):
 
 @pytest.mark.parametrize(
     "n,success,expected,seconds",
-    [(1, True, "UP", 55), (3, False, "DOWN", 30), (1, False, "UP", 55)],
+    [(1, True, "UP", 30), (3, False, "DOWN", 30), (1, False, "UP", 55)],
 )
 def test_remaining(run, send, monkeypatch, n, success, expected, seconds):
     token = uuid4()
@@ -552,3 +556,177 @@ def test_exhausted_failure_is_determinate_without_error_label(run, monkeypatch):
     monkeypatch.setattr(safe_http, "observe", Mock(side_effect=AssertionError))
     tasks.run_check(run.pk)
     assert CheckRun.objects.get().status == "DOWN"
+
+
+@pytest.mark.parametrize(
+    "codes,delay,status",
+    [
+        ([204], 5, "UP"),
+        ([503, 204], 5, "UP"),
+        ([503, None, 204], 5, "UP"),
+        ([503, 503, 503], 5, "DOWN"),
+        ([503, 204], 0, "UP"),
+    ],
+)
+def test_retry_order(run, monkeypatch, codes, delay, status):
+    if delay == 0:
+        # Synthetic snapshot only. The monitors table requires a positive delay.
+        run.check_config["retry_delay_seconds"] = 0
+        run.save(update_fields=["check_config"])
+    events = []
+    responses = iter(codes)
+
+    def observe(config):
+        assert connection.get_autocommit() and config == run.check_config
+        current = CheckAttempt.objects.get(outcome="IN_PROGRESS")
+        events.append(("http", current.attempt_number))
+        code = next(responses)
+        return code, None if code else "TIMEOUT"
+
+    def delay_between(seconds):
+        assert connection.get_autocommit()
+        assert CheckAttempt.objects.latest("attempt_number").outcome == "FAILURE"
+        events.append(("delay", seconds))
+
+    monkeypatch.setattr(safe_http, "observe", observe)
+    monkeypatch.setattr(tasks, "sleep", delay_between)
+    tasks.run_check(run.pk)
+    run.refresh_from_db()
+    assert run.status == status and run.status_code == codes[-1]
+    expected = []
+    for i, code in enumerate(codes, 1):
+        if i > 1 and delay:
+            expected.append(("delay", delay))
+        expected.append(("http", i))
+        attempt = CheckAttempt.objects.get(attempt_number=i)
+        assert attempt.status_code == code and attempt.response_time_ms >= 0
+        assert attempt.outcome == ("SUCCESS" if code == 204 else "FAILURE")
+        assert (
+            attempt.error_type == {204: None, 503: "HTTP_STATUS", None: "TIMEOUT"}[code]
+        )
+    assert events == expected and run.response_time_ms == attempt.response_time_ms
+
+
+def test_retry_resume_mixed_history(run, monkeypatch, send):
+    old = uuid4()
+    assert tasks.claim(run.pk, old, 70)
+    a = sql.execute(sql.ATTEMPT_INSERT, run.pk, old, 1)[0][0]
+    sql.execute(sql.ATTEMPT_FINISH, a, old, "FAILURE", 503, 4, "HTTP_STATUS", None)
+    sql.execute(sql.ATTEMPT_INSERT, run.pk, old, 2)
+    expire(run)
+    tasks.sweep()
+    send.assert_called_with(
+        args=(run.pk,), soft_time_limit=35, time_limit=45, retry=False
+    )
+    calls = []
+
+    def fail(config):
+        calls.append("request")
+        return 502, None
+
+    monkeypatch.setattr(safe_http, "observe", fail)
+    monkeypatch.setattr(tasks, "sleep", calls.append)
+    tasks.run_check(run.pk)
+    run.refresh_from_db()
+    assert run.status == "DOWN" and calls == ["request", 5, "request"]
+    assert list(
+        CheckAttempt.objects.order_by("attempt_number").values_list(
+            "attempt_number", "claim_number", "outcome", "status_code"
+        )
+    ) == [
+        (1, 1, "FAILURE", 503),
+        (2, 1, "ABANDONED", None),
+        (3, 2, "FAILURE", 502),
+        (4, 2, "FAILURE", 502),
+    ]
+
+
+@pytest.mark.parametrize("stage", ["sleep", "http"])
+def test_retry_timeout(run, monkeypatch, stage):
+    def interrupt(*args):
+        raise tasks.SoftTimeLimitExceeded()
+
+    observe = Mock(side_effect=[(503, None), tasks.SoftTimeLimitExceeded()])
+    monkeypatch.setattr(safe_http, "observe", observe)
+    monkeypatch.setattr(
+        tasks, "sleep", interrupt if stage == "sleep" else lambda _: None
+    )
+    tasks.run_check(run.pk)
+    run.refresh_from_db()
+    assert (run.status, run.abort_reason) == ("ABORTED", "TIME_LIMIT")
+    expected = [("FAILURE", "HTTP_STATUS")]
+    if stage == "http":
+        expected.append(("ABANDONED", "TIME_LIMIT"))
+    assert (
+        list(CheckAttempt.objects.order_by("pk").values_list("outcome", "error_type"))
+        == expected
+    )
+    assert observe.call_count == len(expected)
+
+
+@pytest.mark.parametrize("stage", ["sleep", "http", "final", "duplicate"])
+def test_retry_fencing(run, monkeypatch, stage):
+    replacement = uuid4()
+
+    def compete():
+        if stage == "duplicate":
+            tasks.run_check(run.pk)
+        else:
+            expire(run)
+            assert tasks.claim(run.pk, replacement, 55)
+
+    def observe(config):
+        if observe_mock.call_count == 1:
+            return 503, None
+        if stage in ("http", "final"):
+            pool.submit(independent, compete).result(timeout=8)
+        return (503 if stage == "http" else 204), None
+
+    def sleep(seconds):
+        if stage in ("sleep", "duplicate"):
+            pool.submit(independent, compete).result(timeout=8)
+
+    observe_mock = Mock(side_effect=observe)
+    monkeypatch.setattr(safe_http, "observe", observe_mock)
+    monkeypatch.setattr(tasks, "sleep", sleep)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        tasks.run_check(run.pk)
+    run.refresh_from_db()
+    assert observe_mock.call_count == (1 if stage == "sleep" else 2)
+    if stage == "duplicate":
+        assert run.status == "UP" and run.claim_count == 1
+    else:
+        assert run.status == "RUNNING" and run.lease_token == replacement
+        assert CheckAttempt.objects.filter(outcome="ABANDONED").count() == int(
+            stage != "sleep"
+        )
+
+
+@pytest.mark.parametrize("action", ["edit", "pause", "delete"])
+def test_retry_guard(run, monitor, action, monkeypatch):
+    def change(seconds):
+        args = dict(owner=monitor.owner, pk=monitor.pk)
+        if action == "edit":
+            update_monitor(**args, changes={"retry_count": 0, "timeout_seconds": 1})
+        elif action == "pause":
+            set_monitor_active(**args, active=False)
+        else:
+            delete_monitor(**args)
+
+    observe = Mock(side_effect=[(503, None), (204, None)])
+    monkeypatch.setattr(safe_http, "observe", observe)
+    monkeypatch.setattr(tasks, "sleep", change)
+    tasks.run_check(run.pk)
+    if action == "delete":
+        assert observe.call_count == 1 and not CheckRun.objects.exists()
+        return
+    assert observe.call_count == 2 and all(
+        c.args == (run.check_config,) for c in observe.call_args_list
+    )
+    run.refresh_from_db()
+    monitor.refresh_from_db()
+    assert monitor.current_status == "UNKNOWN" and monitor.last_checked_at is None
+    if action == "edit":
+        assert run.status == "ABORTED" and run.abort_reason == "CONFIG_CHANGED"
+    else:
+        assert run.status == "UP" and not monitor.is_active

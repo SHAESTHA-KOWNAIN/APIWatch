@@ -81,7 +81,7 @@ The five authoritative specifications are v1.2.1 (Errata 1). The user owns Git s
 - UTC crash evidence — task `30b662df-24c4-4715-92d3-b7c18bcf7949`, parent 1638, verified child 1666 killed after claim at 12:38:02.140. Delivery two on PID 1674 rejected before natural expiry at 12:38:33.140. Sweep `349ed80c-e39e-439f-8d5d-63c28d4d1250` enqueued at 12:38:46.203. Recovery `e1a87e70-95c5-4992-a0af-2257ba3adb5d` on 1674 recorded claim two, ABANDONED then SUCCESS, UP at 12:38:46.520. Stale insert, finish, lock and abort rejected while RUNNING. Soft-limit task `0c6ba741-af91-4c57-a203-fd914b98b13f` on 1674 aborted with TIME_LIMIT after 10.988 s from claim, one abandoned attempt. Four deliveries across three task IDs.
 - Deferred to Batch C and Phase 4 respectively are complete runtime transport hardening and the retry loop, incident decisions and monitor health updates. Task 3.0 limitations and overdue scheduling behavior remain unchanged.
 
-### Batch C — Stage 3c, Tasks 3.9–3.11 — Approved for manual commit and push
+### Batch C — Stage 3c, Tasks 3.9–3.11 — Approved and committed
 
 **Human verification passed (30/30).** Independent acceptance evidence follows.
 
@@ -95,7 +95,34 @@ The five authoritative specifications are v1.2.1 (Errata 1). The user owns Git s
 - 3.11 On 14 December 2026, 507 backend tests passed in 66.78 s including 77 production transport tests (focused run 8.95 s). Separate reconstructed spike tests passed 77/77 in 21.44 s. Frontend 21/21 in 4.93 s. Dependency, lint, Django, migration, Compose, build and both nginx smoke checks passed. Smoke accounts remain.
 - [Reproduction](../README.md#phase-3-monitoring-engine) — Stage 3a recovered a lost publication. Stage 3b killed verified child 746, rejected duplicate delivery on 787, naturally expired the 31 s lease and recovered UP in 44.94 s with all four stale operations rejected. Soft timeout aborted after 10.982 s from claim. Stage 3c used controlled DNS and real HTTP, persisted relative redirect 204, unexpected 503, DNS failure, blocked mixed answers and redirect, and TIMEOUT at 1,002 ms. Separate production tests exercised real local TLS and DNS. No change to the Task 3.0 failure-injection assumptions.
 - Verifier fingerprints matched. No disposable databases, worker processes or Redis verification keys remained. Empty Redis snapshot confirmed clean. A delayed delivery retains the hard-limit margin even if the lease extends past slot end. Q:claim requires an open slot and sweep protects a valid lease. Unique database ownership does not ensure exactly-once external requests.
-- All 12 Phase 3 tasks (3.0–3.11) are implemented and independently verified. Final manual commit and push, followed by hosted CI, are pending. Phase 4 has not started. No external corporate/cloud or IPv6-only network testing. The earlier publication, overdue-slot and infrastructure limitations remain.
+- Phase 3 closed with all 12 tasks approved and committed. Clean `main` matched `origin/main` at `bb67bb6`. The user confirmed hosted CI #8 passed in 1 min 17 s (8/8 runs successful). Baseline 605 distinct tests passed (507 backend, 77 separate spike, 21 frontend). No external corporate/cloud or IPv6-only network testing. The earlier publication, overdue-slot and infrastructure limitations remain.
+
+## Phase 4 — Incident Management
+
+**4.0 Readiness assessment complete and approved.** Two approved decisions govern later work.
+
+- Batch B follows Architecture §3.6, FR-30 and Q:monitor_status where FR-27 differs. A confirmed first UP with no open incident updates both current_status and last_checked_at.
+- Phase 5 adds FR-31 alert intent creation inside the incident finalisation transaction. No historical backfill.
+
+### Batch A — Tasks 4.1–4.3 — Approved, awaiting manual commit and push
+
+**Human verification passed (20/20).** The senior engineering mentor reviewed and approved the results for commit. Baseline `bb67bb6`. Hosted CI is pending commit and push.
+
+- PostgreSQL and Redis were healthy. Dependency integrity, Ruff, Django system checks and migration checks passed.
+- Independent verification passed 522 backend tests in 73.72 s, including 70 focused engine tests in 44.66 s. The separate spike suite passed 77 tests in 22.63 s. The retained frontend baseline is 21 tests, for 620 distinct tests total.
+- Stage 3a passed scheduled execution and lost-publication recovery. Stage 3b passed natural lease recovery and duplicate rejection, rejected all four stale-token operations and recorded `ABORTED/TIME_LIMIT` after 10.975071 s. Stage 3c passed all six security outcomes and recorded the slow-response `TIMEOUT` at 1,002 ms.
+- Retry fail-fail-success finished UP in 2.146552 s. Retry exhaustion finished DOWN in 2.106796 s. Crash recovery finished DOWN in 40.624135 s after natural 37-second lease expiry, with two claims and two completed failures. Retry-delay timeout preserved one completed failure and recorded `ABORTED/TIME_LIMIT` in 12.946566 s.
+- Development fingerprints were unchanged, with zero disposable databases and zero development check runs. Redis verification scans were empty before and after `BGSAVE`. Redis reported zero unsaved changes, zero background saves in progress and last background save status `ok`.
+- Git whitespace passed and the working tree contained the five expected modified files.
+
+Earlier automated verification passed all 522 backend tests in 94.11 s.
+
+- 4.1 The worker uses the frozen snapshot, records each fenced attempt before HTTP, commits intermediate failures before sleeping and stops on success or determinate exhaustion. HTTP and sleep hold no database transaction. Monitor delay remains 1–60 s. A synthetic snapshot tests zero delay.
+- 4.2 Reclaim continues numbering after abandoned attempts. Only SUCCESS and FAILURE consume budget. No initial delay on resume. Previously a persisted success could still reserve unused retries. Publication and claim now use zero work for finalisation alone (10/20/30 s soft/hard/lease), preserving the delivered hard limit plus 10 s minimum lease.
+- 4.3 On 15 December 2026 the focused PostgreSQL engine suite passed 70/70 in 46.70 s including 15 new cases. Separate spike regressions passed 77/77 in 27.43 s. Frontend baseline retained, no frontend changes or rerun. No dependency or prefork changes requiring the destructive spike matrix.
+- Run `python ../tools/verify-engine.py --retry` from the WSL backend environment. The first fixture setup hit a DNS failure. Creation now uses controlled DNS alongside the worker fixture. Beat and prefork recorded 503/503/204 → UP in 2.248 s and three 503s → DOWN in 2.128 s. Verified child 439 was killed during the delay after one saved failure. Natural 37 s lease expiry allowed claim 2 to issue only attempt 2, ending DOWN in 40.555 s total. A fixture stall during sleep triggered the actual soft limit in 12.952 s, ABORTED/TIME_LIMIT with one completed failure.
+- Stages 3a–3c passed including lost publication, natural 31 s lease recovery in 45.376 s, four stale writes rejected, in-flight timeout in 10.976 s and all six security outcomes (1,003 ms HTTP timeout). Development fingerprints matched. No disposable databases, verifier processes, development runs or DB 14 verification keys remained. Redis BGSAVE succeeded with zero pending changes.
+- Batch B retains incident persistence, guarded transitions and health updates. Batch C retains incident APIs, UI, polling and end-to-end review. No incident or monitor health changes in Batch A. A crash after sending HTTP can still leave an unknown result and a repeated external request.
 
 ## Later dependencies
 

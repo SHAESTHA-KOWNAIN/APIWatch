@@ -1,4 +1,4 @@
-"""Use --recovery for Stage 3b or --security for Stage 3c. Run with WSL backend Python and local Compose services."""
+"""WSL + Compose engine checks. Modes: default, --recovery, --security, --retry."""
 
 import os
 import threading
@@ -33,6 +33,10 @@ if sys.argv[1:] == ["--recovery"]:
     os.environ["VERIFY_RECOVERY"] = "1"
     sys.argv.pop()
 recovery = os.getenv("VERIFY_RECOVERY") == "1"
+if sys.argv[1:] == ["--retry"]:
+    os.environ["VERIFY_RETRY"] = "1"
+    sys.argv.pop()
+retry = os.getenv("VERIFY_RETRY") == "1"
 child = len(sys.argv) > 1
 if not child:
     key = "apiwatch_verify_" + uuid4().hex
@@ -61,7 +65,7 @@ app.conf.update(
 
 
 def record(kind, task):
-    if recovery and task.name == "checks.tasks.run_check":
+    if (recovery or retry) and task.name == "checks.tasks.run_check":
         with open("events", "a") as f:
             print(
                 json.dumps(
@@ -87,7 +91,7 @@ def done(task, **kwargs):
     record("done", task)
 
 
-def verify_recovery(worker, tmp, owner):
+def event_helpers(worker, tmp):
     path = Path(tmp) / "events"
 
     def events(kind):
@@ -108,14 +112,10 @@ def verify_recovery(worker, tmp, owner):
             time.sleep(0.1)
         raise TimeoutError(str(events("start")))
 
-    wait(lambda: events("blocked"), 40)
-    run = CheckRun.objects.get()
-    old = run.lease_token
-    assert CheckAttempt.objects.get().outcome == "IN_PROGRESS"
-    assert run.claim_count == 1 and run.lease_expires_at - run.started_at == timedelta(
-        seconds=31
-    )
-    _, task_id, pid, _, _ = events("blocked")[0]
+    return events, wait
+
+
+def kill_child(worker, run, task_id, pid):
     fd = os.pidfd_open(pid)
     try:
         proc = Path(f"/proc/{pid}")
@@ -142,6 +142,19 @@ def verify_recovery(worker, tmp, owner):
         signal.pidfd_send_signal(fd, signal.SIGKILL)
     finally:
         os.close(fd)
+
+
+def verify_recovery(worker, tmp, owner):
+    events, wait = event_helpers(worker, tmp)
+    wait(lambda: events("blocked"), 40)
+    run = CheckRun.objects.get()
+    old = run.lease_token
+    assert CheckAttempt.objects.get().outcome == "IN_PROGRESS"
+    assert run.claim_count == 1 and run.lease_expires_at - run.started_at == timedelta(
+        seconds=31
+    )
+    _, task_id, pid, _, _ = events("blocked")[0]
+    kill_child(worker, run, task_id, pid)
     wait(lambda: events("done"), 18)
     delivery = events("done")[0]
     assert delivery[1] == task_id and delivery[3] and delivery[2] != pid
@@ -229,6 +242,74 @@ def answers(host, remaining):
     return ["8.8.8.8"]
 
 
+RETRY_CASES = {
+    "sequence": ([503, 503, 204], "UP"),
+    "exhaust": ([503, 503, 503], "DOWN"),
+    "crash": ([503, 503], "DOWN"),
+    "delay": ([503], "ABORTED"),
+}
+requests = {case: 0 for case in RETRY_CASES}
+
+
+def retry_sleep(seconds):
+    run = CheckRun.objects.select_related("monitor").get(
+        pk=current_task.request.args[0]
+    )
+    assert seconds == run.check_config["retry_delay_seconds"]
+    if run.monitor.name in ("crash", "delay"):
+        # Hold the child in the delay until SIGKILL or Celery's actual soft limit.
+        record(run.monitor.name, current_task)
+        time.sleep(40)
+        raise AssertionError("Expected interruption during retry delay")
+    time.sleep(seconds)
+
+
+def verify_retry(worker, tmp):
+    events, wait = event_helpers(worker, tmp)
+    wait(lambda: events("crash"), 55)
+    run = CheckRun.objects.get(monitor__name="crash")
+    first = CheckAttempt.objects.filter(check_run=run).values().get()
+    expiry = run.lease_expires_at
+    assert first["outcome"] == "FAILURE" and first["claim_number"] == 1
+    assert expiry - run.started_at == timedelta(seconds=37)
+    _, task_id, pid, _, _ = events("crash")[0]
+    kill_child(worker, run, task_id, pid)
+    wait(lambda: CheckRun.objects.filter(finished_at__isnull=False).count() == 4, 95)
+    for name, (codes, expected) in RETRY_CASES.items():
+        result = CheckRun.objects.get(monitor__name=name)
+        attempts = list(
+            CheckAttempt.objects.filter(check_run=result)
+            .order_by("attempt_number")
+            .values()
+        )
+        assert result.status == expected and requests[name] == len(codes)
+        assert [a["attempt_number"] for a in attempts] == list(range(1, len(codes) + 1))
+        assert [a["status_code"] for a in attempts] == codes
+        outcomes = [a["outcome"] for a in attempts]
+        assert outcomes == ["SUCCESS" if c == 204 else "FAILURE" for c in codes]
+        assert result.claim_count == (2 if name == "crash" else 1)
+        if name == "crash":
+            assert attempts[0] == first and attempts[1]["claim_number"] == 2
+            assert (
+                attempts[1]["started_at"] >= expiry
+                and run.lease_token != result.lease_token
+            )
+        if name == "delay":
+            assert events("delay") and result.abort_reason == "TIME_LIMIT"
+        print(
+            "PASS",
+            name,
+            outcomes,
+            result.status,
+            result.abort_reason,
+            "claims",
+            result.claim_count,
+            "elapsed",
+            result.finished_at - result.started_at,
+            flush=True,
+        )
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -236,6 +317,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         assert self.headers["Host"] == "public.example"
         path = self.path.split("?")[0]
+        if retry:
+            name = path[1:]
+            index = requests[name]
+            requests[name] += 1
+            self.send_response(RETRY_CASES[name][0][index])
+            self.end_headers()
+            return
         if path == "/slow":
             try:
                 for byte in b"HTTP/1.1 200 OK\r\n\r\n":
@@ -259,7 +347,7 @@ class Handler(BaseHTTPRequestHandler):
 
 @contextmanager
 def fixture_server():
-    if not security:
+    if not (security or retry):
         yield
         return
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -324,7 +412,7 @@ def fixture_dial(self, ip, port, *args):
             cursor.execute("SHOW " + name)
             assert cursor.fetchone()[0] == "5s"
     print("Validated IP, fixture stream, 5s database timeouts", flush=True)
-    if security:
+    if security or retry:
         return original_dial(self, "127.0.0.1", int(os.environ["VERIFY_PORT"]), *args)
     if recovery:
         run = CheckRun.objects.get(pk=current_task.request.args[0])
@@ -355,8 +443,20 @@ def trial():
             timeout_seconds=1,
             retry_count=0,
         )
-    if security:
+    if security or retry:
         safe_http.ssrf.resolve_addresses = lambda *_: ["8.8.8.8"]
+    if retry:
+        for name in RETRY_CASES:
+            Monitor.objects.create(
+                owner=owner,
+                name=name,
+                url=f"http://public.example/{name}",
+                timeout_seconds=1,
+                expected_status_codes="204",
+                retry_count=1 if name in ("crash", "delay") else 2,
+                retry_delay_seconds=5 if name == "crash" else 1,
+            )
+    if security:
         for case in CASES:
             host = case if case in ("dns", "blocked") else "public"
             Monitor.objects.create(
@@ -367,7 +467,7 @@ def trial():
                 timeout_seconds=1,
                 retry_count=0,
             )
-    for name in () if recovery or security else ("lost", "scheduled"):
+    for name in () if recovery or security or retry else ("lost", "scheduled"):
         Monitor.objects.create(owner=owner, name=name, url="http://8.8.8.8/")
         if name == "lost":
             queries.execute(queries.DISPATCH)
@@ -385,6 +485,8 @@ def trial():
                 )
             if recovery:
                 return verify_recovery(processes[0], tmp, owner)
+            if retry:
+                return verify_retry(processes[0], tmp)
             end = time.monotonic() + 65
             while time.monotonic() < end:
                 assert all(p.poll() is None for p in processes)
@@ -475,7 +577,11 @@ if not child:
 elif sys.argv[1] == "trial":
     trial()
 elif sys.argv[1] == "worker":
-    if security:
+    if retry:
+        from checks import tasks
+
+        tasks.sleep = retry_sleep
+    if security or retry:
         safe_http.ssrf.resolve_addresses = answers
     safe_http.SafeBackend._connect_ip = fixture_dial
     app.worker_main(
