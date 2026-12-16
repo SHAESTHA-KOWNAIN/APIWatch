@@ -116,7 +116,14 @@ def finish(run, token, attempt, code, elapsed, error, *, recorded_outcome=None):
     )
     if not active:
         return
-    # Batch B adds incident decisions and monitor health updates here.
+    if outcome == "SUCCESS":
+        sql.execute(sql.INCIDENT_RESOLVE, run.monitor_id, run.pk)
+    else:
+        # Persist the transport category and numeric status only.
+        cause = f"HTTP {code}" if error == "HTTP_STATUS" else error
+        if not sql.execute(sql.INCIDENT_OPEN, run.monitor_id, run.pk, cause):
+            sql.execute(sql.INCIDENT_UPDATE, run.monitor_id, run.pk, cause)
+    sql.execute(sql.MONITOR_STATUS, run.monitor_id)
 
 
 def execute_attempts(run, token):

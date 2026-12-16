@@ -104,9 +104,9 @@ The five authoritative specifications are v1.2.1 (Errata 1). The user owns Git s
 - Batch B follows Architecture §3.6, FR-30 and Q:monitor_status where FR-27 differs. A confirmed first UP with no open incident updates both current_status and last_checked_at.
 - Phase 5 adds FR-31 alert intent creation inside the incident finalisation transaction. No historical backfill.
 
-### Batch A — Tasks 4.1–4.3 — Approved, awaiting manual commit and push
+### Batch A — Tasks 4.1–4.3 — Approved and committed
 
-**Human verification passed (20/20).** The senior engineering mentor reviewed and approved the results for commit. Baseline `bb67bb6`. Hosted CI is pending commit and push.
+**Human verification passed (20/20).** The senior engineering mentor approved closure. From baseline `bb67bb6`, commit `0f35f22` matched clean `main` and `origin/main`. The user confirmed hosted CI #9 passed in 1 min 28 s, with all nine runs green.
 
 - PostgreSQL and Redis were healthy. Dependency integrity, Ruff, Django system checks and migration checks passed.
 - Independent verification passed 522 backend tests in 73.72 s, including 70 focused engine tests in 44.66 s. The separate spike suite passed 77 tests in 22.63 s. The retained frontend baseline is 21 tests, for 620 distinct tests total.
@@ -123,6 +123,23 @@ Earlier automated verification passed all 522 backend tests in 94.11 s.
 - Run `python ../tools/verify-engine.py --retry` from the WSL backend environment. The first fixture setup hit a DNS failure. Creation now uses controlled DNS alongside the worker fixture. Beat and prefork recorded 503/503/204 → UP in 2.248 s and three 503s → DOWN in 2.128 s. Verified child 439 was killed during the delay after one saved failure. Natural 37 s lease expiry allowed claim 2 to issue only attempt 2, ending DOWN in 40.555 s total. A fixture stall during sleep triggered the actual soft limit in 12.952 s, ABORTED/TIME_LIMIT with one completed failure.
 - Stages 3a–3c passed including lost publication, natural 31 s lease recovery in 45.376 s, four stale writes rejected, in-flight timeout in 10.976 s and all six security outcomes (1,003 ms HTTP timeout). Development fingerprints matched. No disposable databases, verifier processes, development runs or DB 14 verification keys remained. Redis BGSAVE succeeded with zero pending changes.
 - Batch B retains incident persistence, guarded transitions and health updates. Batch C retains incident APIs, UI, polling and end-to-end review. No incident or monitor health changes in Batch A. A crash after sending HTTP can still leave an unknown result and a repeated external request.
+
+### Batch B — Tasks 4.4–4.6 — Approved, awaiting manual commit and push
+
+**Human verification passed (26/26).** On 17 December 2026 the user confirmed independent acceptance and engineering review approval for commit. Commit and hosted CI confirmation are pending.
+
+- All 548 backend tests passed in 90.97 s, including the focused engine and incident suite (96 in 47.72 s) and its incident subset (26 in 15.53 s). Separate spike regressions passed 77/77 in 19.68 s.
+- All five integration modes passed. Independent checks confirmed incident lifecycle, concurrency, rollback, fencing and retry recovery.
+- Development fingerprints matched. Disposable databases, development runs, development incidents and Redis verification keys all counted zero. Redis reported zero unsaved changes, zero background saves in progress and last save status `ok`. Git whitespace and seven-file scope checks passed.
+
+Automated verification passed on 16 December 2026 against baseline `0f35f22`.
+
+- 4.4 Applied `incidents.0001_initial` after checks 0001 and monitors 0002. PostgreSQL inspection confirmed 13 columns, two checks, the unique open-incident and descending history indexes, monitor CASCADE and both run SET NULL references. Migration reversal and reapplication passed in pytest's disposable database. Application data fingerprints matched across migration, excluding the new table and Django migration, permission and content-type metadata.
+- 4.5 The existing monitor-first, token-fenced transaction completes eligible runs, opens or updates once per failed run, resolves on success and derives health from the open incident. Causes use a transport category or HTTP status. Paused results are recorded only. Aborts leave incidents and health untouched. Escalation fields are schema-only. Batch C owns APIs and UI. Phase 5 adds atomic alert intent for subsequent transitions, with no historical backfill specified.
+- 4.6 All 548 backend tests passed in 89.60 s, including 26 new incident and 70 engine cases (focused 96 in 64.04 s). Independent connections verified contention with pg_blocking_pids for both orders of pause, edit and deletion against finalisation, duplicate completion and competing inserts. Injected integrity failures rolled back attempt, run and incident writes. Separate spike tests passed 77/77 in 24.69 s. Frontend baseline retained at 21. Dependency, Ruff, Django, migration, whitespace and secret-pattern checks passed.
+- `python ../tools/verify-engine.py --incidents` from the WSL backend used Beat for the initial dispatch and explicitly dispatched subsequent due fixture slots. Controlled HTTP produced UP, DOWN, DOWN, UP, DOWN with 1/3/3/1/3 attempts. Incident 1 survived pause/resume and resolved after 5 s with two failed runs. Incident 3 opened on recurrence. Sequence gaps are allowed.
+- Stage 3a recovered lost publication. Stage 3b recovered after natural expiry in 45.065 s, rejected duplicate and four stale operations and aborted on soft timeout in 10.982 s. Stage 3c passed all six outcomes including timeout at 1,002 ms. Retry sequence, exhaustion, recovery and delay timeout passed in 2.119/2.107/40.490/12.933 s respectively.
+- Verifier development fingerprints matched. Zero disposable verifier databases, development runs, incidents, verifier processes or Redis verification keys remained. DB 14 scans were empty before and after BGSAVE, with zero unsaved changes, zero active saves and last status ok.
 
 ## Later dependencies
 

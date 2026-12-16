@@ -1,4 +1,4 @@
-"""WSL + Compose engine checks. Modes: default, --recovery, --security, --retry."""
+"""WSL + Compose engine checks. Modes: default, --recovery, --security, --retry, --incidents."""
 
 import os
 import threading
@@ -37,6 +37,10 @@ if sys.argv[1:] == ["--retry"]:
     os.environ["VERIFY_RETRY"] = "1"
     sys.argv.pop()
 retry = os.getenv("VERIFY_RETRY") == "1"
+if sys.argv[1:] == ["--incidents"]:
+    os.environ["VERIFY_INCIDENTS"] = "1"
+    sys.argv.pop()
+incidents = os.getenv("VERIFY_INCIDENTS") == "1"
 child = len(sys.argv) > 1
 if not child:
     key = "apiwatch_verify_" + uuid4().hex
@@ -317,6 +321,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         assert self.headers["Host"] == "public.example"
         path = self.path.split("?")[0]
+        if incidents:
+            self.send_response(503 if outage.is_set() else 204)
+            self.end_headers()
+            return
         if retry:
             name = path[1:]
             index = requests[name]
@@ -347,7 +355,7 @@ class Handler(BaseHTTPRequestHandler):
 
 @contextmanager
 def fixture_server():
-    if not (security or retry):
+    if not (security or retry or incidents):
         yield
         return
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -412,7 +420,7 @@ def fixture_dial(self, ip, port, *args):
             cursor.execute("SHOW " + name)
             assert cursor.fetchone()[0] == "5s"
     print("Validated IP, fixture stream, 5s database timeouts", flush=True)
-    if security or retry:
+    if security or retry or incidents:
         return original_dial(self, "127.0.0.1", int(os.environ["VERIFY_PORT"]), *args)
     if recovery:
         run = CheckRun.objects.get(pk=current_task.request.args[0])
@@ -429,6 +437,97 @@ def fixture_dial(self, ip, port, *args):
     return FixtureStream()
 
 
+outage = threading.Event()
+
+
+def verify_incidents(worker, tmp, owner):
+    from checks.tasks import dispatch
+    from incidents.models import Incident
+    from monitors.services import set_monitor_active
+
+    monitor = Monitor.objects.get()
+    _, wait = event_helpers(worker, tmp)
+
+    def check(number, status):
+        if number > 1:
+            # Make only this disposable monitor due. Beat handles the initial slot.
+            if number != 4:
+                Monitor.objects.filter(pk=monitor.pk).update(
+                    next_check_at=timezone.now()
+                )
+            dispatch()
+        wait(
+            lambda: (
+                CheckRun.objects.filter(finished_at__isnull=False).count() == number
+            ),
+            40,
+        )
+        run = CheckRun.objects.latest("id")
+        monitor.refresh_from_db()
+        assert run.status == monitor.current_status == status
+        assert monitor.last_checked_at == run.finished_at
+        outcomes = list(run.checkattempt_set.values_list("outcome", flat=True))
+        assert outcomes == (["SUCCESS"] if status == "UP" else ["FAILURE"] * 3)
+        print("Run", run.pk, status, outcomes, flush=True)
+        return run
+
+    check(1, "UP")
+    assert not Incident.objects.exists()
+    outage.set()
+    first = check(2, "DOWN")
+    incident = Incident.objects.get()
+    assert incident.status == "OPEN" and incident.failed_run_count == 1
+    assert (
+        incident.started_at == first.started_at
+        and incident.last_failure_at == first.finished_at
+    )
+    assert incident.opened_by_run_id == first.pk and incident.cause == "HTTP 503"
+    second = check(3, "DOWN")
+    assert Incident.objects.get().pk == incident.pk
+    incident.refresh_from_db()
+    assert (
+        incident.failed_run_count == 2
+        and incident.last_failure_at == second.finished_at
+    )
+    before = Incident.objects.values().get()
+    for active in (False, True):
+        if active:
+            outage.clear()
+        set_monitor_active(owner=owner, pk=monitor.pk, active=active)
+        monitor.refresh_from_db()
+        assert monitor.is_active == active and monitor.current_status == "DOWN"
+        assert (
+            monitor.last_checked_at == second.finished_at
+            and Incident.objects.values().get() == before
+        )
+    restored = check(4, "UP")
+    incident.refresh_from_db()
+    assert incident.status == "RESOLVED" and incident.resolved_by_run_id == restored.pk
+    assert (
+        incident.ended_at == restored.finished_at
+        and incident.started_at == first.started_at
+    )
+    assert incident.duration_seconds == round(
+        (incident.ended_at - incident.started_at).total_seconds()
+    )
+    outage.set()
+    last = check(5, "DOWN")
+    new = Incident.objects.get(status="OPEN")
+    assert new.pk != incident.pk and new.opened_by_run_id == last.pk
+    assert new.failed_run_count == 1 and Incident.objects.count() == 2
+    print(
+        "PASS incident",
+        incident.pk,
+        "failed runs",
+        incident.failed_run_count,
+        "duration",
+        incident.duration_seconds,
+        "seconds, new incident",
+        new.pk,
+        flush=True,
+    )
+
+
 def trial():
     from django.core.management import call_command
 
@@ -443,8 +542,15 @@ def trial():
             timeout_seconds=1,
             retry_count=0,
         )
-    if security or retry:
+    if security or retry or incidents:
         safe_http.ssrf.resolve_addresses = lambda *_: ["8.8.8.8"]
+    if incidents:
+        Monitor.objects.create(
+            owner=owner,
+            name="incident",
+            url="http://public.example/check",
+            retry_delay_seconds=1,
+        )
     if retry:
         for name in RETRY_CASES:
             Monitor.objects.create(
@@ -467,7 +573,9 @@ def trial():
                 timeout_seconds=1,
                 retry_count=0,
             )
-    for name in () if recovery or security or retry else ("lost", "scheduled"):
+    for name in (
+        () if recovery or security or retry or incidents else ("lost", "scheduled")
+    ):
         Monitor.objects.create(owner=owner, name=name, url="http://8.8.8.8/")
         if name == "lost":
             queries.execute(queries.DISPATCH)
@@ -483,6 +591,8 @@ def trial():
                         start_new_session=True,
                     )
                 )
+            if incidents:
+                return verify_incidents(processes[0], tmp, owner)
             if recovery:
                 return verify_recovery(processes[0], tmp, owner)
             if retry:
@@ -581,7 +691,7 @@ elif sys.argv[1] == "worker":
         from checks import tasks
 
         tasks.sleep = retry_sleep
-    if security or retry:
+    if security or retry or incidents:
         safe_http.ssrf.resolve_addresses = answers
     safe_http.SafeBackend._connect_ip = fixture_dial
     app.worker_main(

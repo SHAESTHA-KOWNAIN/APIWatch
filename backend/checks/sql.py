@@ -120,6 +120,42 @@ WHERE monitor_id = %(1)s AND status = 'QUEUED'
 RETURNING id;
 """
 
+INCIDENT_OPEN = """
+INSERT INTO incidents (monitor_id, started_at, cause, last_failure_at, opened_by_run_id)
+SELECT %(1)s, r.started_at, %(3)s, r.finished_at, r.id
+FROM check_runs r WHERE r.id = %(2)s
+ON CONFLICT (monitor_id) WHERE status = 'OPEN' DO NOTHING
+RETURNING id;
+"""
+
+INCIDENT_UPDATE = """
+UPDATE incidents i
+SET last_failure_at = r.finished_at, failed_run_count = i.failed_run_count + 1, cause = %(3)s
+FROM check_runs r
+WHERE r.id = %(2)s AND i.monitor_id = %(1)s AND i.status = 'OPEN'
+RETURNING i.id;
+"""
+
+INCIDENT_RESOLVE = """
+UPDATE incidents i
+SET status = 'RESOLVED', ended_at = r.finished_at,
+    duration_seconds = GREATEST(0, EXTRACT(EPOCH FROM (r.finished_at - i.started_at))::int),
+    resolved_by_run_id = r.id
+FROM check_runs r
+WHERE r.id = %(2)s AND i.monitor_id = %(1)s AND i.status = 'OPEN'
+RETURNING i.id;
+"""
+
+MONITOR_STATUS = """
+UPDATE monitors
+SET current_status = CASE WHEN EXISTS (SELECT 1 FROM incidents
+                                       WHERE monitor_id = %(1)s AND status = 'OPEN')
+                          THEN 'DOWN' ELSE 'UP' END,
+    last_checked_at = now(),
+    updated_at = now()
+WHERE id = %(1)s;
+"""
+
 SWEEP_ABORT = """
 WITH doomed AS (
     SELECT id, status
