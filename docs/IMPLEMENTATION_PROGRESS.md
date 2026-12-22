@@ -141,9 +141,9 @@ Automated verification passed on 16 December 2026 against baseline `0f35f22`.
 - Stage 3a recovered lost publication. Stage 3b recovered after natural expiry in 45.065 s, rejected duplicate and four stale operations and aborted on soft timeout in 10.982 s. Stage 3c passed all six outcomes including timeout at 1,002 ms. Retry sequence, exhaustion, recovery and delay timeout passed in 2.119/2.107/40.490/12.933 s respectively.
 - Verifier development fingerprints matched. Zero disposable verifier databases, development runs, incidents, verifier processes or Redis verification keys remained. DB 14 scans were empty before and after BGSAVE, with zero unsaved changes, zero active saves and last status ok.
 
-### Batch C — Tasks 4.7–4.9 — Engineering-approved, awaiting manual commit and push
+### Batch C — Tasks 4.7–4.9 — Approved and committed
 
-On 22 December 2026, the user confirmed independent human acceptance of B7 (dashboard lifecycle retest), B8 (PostgreSQL cleanup) and B9 (Redis and Git verification). Engineering review approved the batch for commit subject to confirmation of the previously completed acceptance checks. Remaining acceptance confirmation, manual commit, push and hosted CI are pending.
+Phase 4 formally complete. The user confirmed all 30 browser checks, B1–B6 (infrastructure, backend, spikes, frontend, nginx and engine), B7–B9 and successful hosted CI #11 (1 min 28 s) at `79fdec4`. Local main matches origin/main.
 
 - B7 passed all seven worker-driven scenarios and all six dashboard assertions, including browser visibility recovery, the complete incident lifecycle, ownership and deletion. The visibility-related verifier defect was resolved in `tools/incident_demo.py` by accounting for visible polling time within a bounded overall deadline and adding diagnostic observations. Production polling policy remains unchanged.
 - B8 confirmed zero disposable PostgreSQL databases, zero development check runs and zero development incidents. Development fingerprints were unchanged.
@@ -158,6 +158,24 @@ On 22 December 2026, the user confirmed independent human acceptance of B7 (dash
 
 - Chrome observed seven real worker runs without reload. Initial UP and fail-fail-success opened nothing. Two DOWN runs shared one incident. An UP completing while paused preserved DOWN and the open incident. Resume scheduled recovery, a subsequent failure opened a distinct incident, and deletion cleared history. Owner and foreign account API checks passed.
 - The first dashboard trial overlapped smoke account creation and failed its development fingerprint guard. The isolated rerun passed with matching fingerprints. Before the interactive demo, development runs and incidents, disposable verifier databases, verifier processes and DB 14 verification keys were zero. Redis BGSAVE completed with zero unsaved changes and status ok. The interactive trial keeps its own resources until quit. Git whitespace and scope passed. The secret scan matched a synthetic redaction test URL only.
+
+## Phase 5 — Notifications
+
+**Task 5.0 — Approved and complete.** Engineering readiness approved. No new dependencies or historical backfill.
+
+### Batch A — Tasks 5.1–5.3 — Human verification passed
+
+Automated verification passed on 22 December 2026 against baseline `79fdec4`.
+
+- 5.1 Applied `alerts.0001_initial` using native PostgreSQL DDL and matching Django state. Inspected 13 columns, sequence, defaults, both cascading foreign keys, two checks, unique deduplication key, incident index and partial pending index. Disposable reversal and reapplication preserved prior incident history without creating alerts. The incident migration test now restores dependent migrations too.
+- 5.2 FR-31 and Q:alert_insert persist one PENDING DOWN on open and one PENDING UP on resolution inside fenced, monitor-first finalisation. Each transition snapshots the owner email and uses deterministic identifiers. Duplicate keys are harmless. Other insertion failures roll back the transition, health and run changes.
+- 5.3 PostgreSQL passed 559 backend tests in 114.04 s including six new cases. The overlapping focused alert and incident suite passed 32 in 27.08 s, including concurrent inserts, guards, cascades and rollback in both directions. Dependency integrity, Ruff, Django checks, migration drift and pending migration checks passed. Retained 77 spike and 23 frontend tests were not rerun (659 distinct tests).
+- Isolated `--incidents` with Beat, prefork and controlled transport produced UP, DOWN, DOWN, UP, DOWN. Incident 1 recorded two failed runs over 5 s and exactly one pending DOWN and UP pair. Incident 3 got its own DOWN. Development fingerprints matched. No disposable databases, verifier processes, development runs, incidents, alerts or DB 14 verification keys remained. Redis BGSAVE finished with zero unsaved changes, no save in progress and status ok. Git whitespace, scope and secret-pattern checks passed.
+- Independent human acceptance confirmed by the user on 22 December 2026 (20/20 checks). PostgreSQL and Redis healthy. Dependency integrity, Ruff and Django checks passed, with no migration drift or pending migrations. AlertLog migration applied and actual PostgreSQL schema verified (13 columns, two cascading foreign keys, two CHECK constraints and all required indexes).
+- Independent focused tests passed 32/32 in 28.87 s. Full backend suite passed 559/559 in 145.34 s. Total distinct automated test inventory remains 659 (559 backend, 77 separate spike, 23 frontend).
+- All five worker-driven incident scenarios passed. Exactly one PENDING DOWN and one PENDING UP persisted for the original incident. Repeated failures created no duplicate alerts, and a subsequent outage created a separate incident.
+- All four PostgreSQL cleanup counts were zero (disposable databases, development check runs, incidents and alerts). Redis verification scans were empty. Redis persistence confirmed zero unsaved changes, zero background saves in progress and last save status ok. Development fingerprints unchanged. Git whitespace and expected eight-file scope confirmed.
+- **Engineering-approved, awaiting manual commit and push.** Hosted CI verification pending. Batch B owns publication, SMTP delivery, claims, retries and sweeping. No escalation behavior or live email in Batch A.
 
 ## Later dependencies
 

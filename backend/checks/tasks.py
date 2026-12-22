@@ -12,6 +12,7 @@ from django.db import DatabaseError, IntegrityError, transaction
 from kombu.exceptions import OperationalError
 from redis.exceptions import RedisError
 
+from monitors.models import Monitor
 from monitors.validation import parse_expected_status_codes, required_budget
 from . import sql, safe_http
 from .models import CheckRun, CheckAttempt
@@ -117,13 +118,21 @@ def finish(run, token, attempt, code, elapsed, error, *, recorded_outcome=None):
     if not active:
         return
     if outcome == "SUCCESS":
-        sql.execute(sql.INCIDENT_RESOLVE, run.monitor_id, run.pk)
+        transition = sql.execute(sql.INCIDENT_RESOLVE, run.monitor_id, run.pk)
+        alert_type = "UP"
     else:
         # Persist the transport category and numeric status only.
         cause = f"HTTP {code}" if error == "HTTP_STATUS" else error
-        if not sql.execute(sql.INCIDENT_OPEN, run.monitor_id, run.pk, cause):
+        transition = sql.execute(sql.INCIDENT_OPEN, run.monitor_id, run.pk, cause)
+        alert_type = "DOWN"
+        if not transition:
             sql.execute(sql.INCIDENT_UPDATE, run.monitor_id, run.pk, cause)
     sql.execute(sql.MONITOR_STATUS, run.monitor_id)
+    if transition:
+        recipient = Monitor.objects.values_list("owner__email", flat=True).get(
+            pk=run.monitor_id
+        )
+        sql.execute(sql.ALERT_INSERT, transition[0][0], run.monitor_id, alert_type, recipient)
 
 
 def execute_attempts(run, token):

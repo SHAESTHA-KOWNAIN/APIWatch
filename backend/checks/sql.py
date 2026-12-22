@@ -146,6 +146,14 @@ WHERE r.id = %(2)s AND i.monitor_id = %(1)s AND i.status = 'OPEN'
 RETURNING i.id;
 """
 
+ALERT_INSERT = """
+INSERT INTO alert_logs (incident_id, monitor_id, alert_type, dedup_key, message_id, recipient)
+VALUES (%(1)s, %(2)s, %(3)s, 'incident:' || %(1)s::text || ':' || %(3)s,
+        '<incident-' || %(1)s::text || '-' || %(3)s || '@apiwatch.local>', %(4)s)
+ON CONFLICT (dedup_key) DO NOTHING
+RETURNING id;
+"""
+
 MONITOR_STATUS = """
 UPDATE monitors
 SET current_status = CASE WHEN EXISTS (SELECT 1 FROM incidents

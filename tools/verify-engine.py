@@ -456,6 +456,7 @@ outage = threading.Event()
 
 
 def verify_incidents(worker, tmp, owner):
+    from alerts.models import AlertLog
     from checks.tasks import dispatch
     from incidents.models import Incident
     from monitors.services import set_monitor_active
@@ -488,10 +489,13 @@ def verify_incidents(worker, tmp, owner):
 
     check(1, "UP")
     assert not Incident.objects.exists()
+    assert not AlertLog.objects.exists()
     outage.set()
     first = check(2, "DOWN")
     incident = Incident.objects.get()
     assert incident.status == "OPEN" and incident.failed_run_count == 1
+    down = AlertLog.objects.get()
+    assert down.incident_id == incident.pk and down.alert_type == "DOWN"
     assert (
         incident.started_at == first.started_at
         and incident.last_failure_at == first.finished_at
@@ -515,6 +519,7 @@ def verify_incidents(worker, tmp, owner):
             monitor.last_checked_at == second.finished_at
             and Incident.objects.values().get() == before
         )
+    assert AlertLog.objects.get().pk == down.pk
     restored = check(4, "UP")
     incident.refresh_from_db()
     assert incident.status == "RESOLVED" and incident.resolved_by_run_id == restored.pk
@@ -525,11 +530,22 @@ def verify_incidents(worker, tmp, owner):
     assert incident.duration_seconds == round(
         (incident.ended_at - incident.started_at).total_seconds()
     )
+    intents = list(AlertLog.objects.order_by("pk"))
+    assert [row.alert_type for row in intents] == ["DOWN", "UP"]
+    for row in intents:
+        assert row.incident_id == incident.pk and row.monitor_id == monitor.pk
+        assert row.recipient == owner.email and row.delivery_status == "PENDING"
+        assert row.attempts == 0 and row.sent_at is None
+        assert row.dedup_key == f"incident:{incident.pk}:{row.alert_type}"
+        assert row.message_id == f"<incident-{incident.pk}-{row.alert_type}@apiwatch.local>"
+    print("PASS one PENDING DOWN and one PENDING UP for incident", incident.pk, flush=True)
     outage.set()
     last = check(5, "DOWN")
     new = Incident.objects.get(status="OPEN")
     assert new.pk != incident.pk and new.opened_by_run_id == last.pk
     assert new.failed_run_count == 1 and Incident.objects.count() == 2
+    assert AlertLog.objects.count() == 3
+    assert AlertLog.objects.get(incident=new).alert_type == "DOWN"
     print(
         "PASS incident",
         incident.pk,

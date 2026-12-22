@@ -9,6 +9,7 @@ from django.db import IntegrityError, connection, connections, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.utils import timezone
 
+from alerts.models import AlertLog
 from checks import sql, tasks
 from checks.models import CheckAttempt, CheckRun
 from monitors.models import Monitor
@@ -54,9 +55,12 @@ def opened(monitor, **fields):
 def test_migration_roundtrip():
     # Only pytest's disposable database may drop the incident table.
     assert connection.settings_dict["NAME"].startswith("test_")
-    MigrationExecutor(connection).migrate([("incidents", None)])
+    executor = MigrationExecutor(connection)
+    targets = executor.loader.graph.leaf_nodes()
+    executor.migrate([("incidents", None)])
     assert "incidents" not in connection.introspection.table_names()
-    MigrationExecutor(connection).migrate([("incidents", "0001_initial")])
+    # Reversing incidents also reverses dependent apps such as alerts.
+    MigrationExecutor(connection).migrate(targets)
     with connection.cursor() as cursor:
         assert (
             len(connection.introspection.get_table_description(cursor, "incidents"))
@@ -117,6 +121,7 @@ def test_lifecycle_and_native_deletion(monitor, monkeypatch):
     assert execute(204).status == "UP"
     assert execute(503, 503, 204).status == "UP"
     assert not Incident.objects.exists()
+    assert not AlertLog.objects.exists()
     first = execute(503, 503, 503)
     incident = Incident.objects.get()
     assert incident.failed_run_count == 1 and incident.cause == "HTTP 503"
@@ -157,6 +162,7 @@ def test_lifecycle_and_native_deletion(monitor, monkeypatch):
 def test_guards(monitor, action, monkeypatch):
     finish(pending(monitor))
     before = Incident.objects.values().get()
+    alert = AlertLog.objects.values().get()
     monitor.refresh_from_db()
     checked = monitor.last_checked_at
     owner = dict(owner=monitor.owner, pk=monitor.pk)
@@ -192,6 +198,7 @@ def test_guards(monitor, action, monkeypatch):
     monitor.refresh_from_db()
     assert monitor.last_checked_at == checked and monitor.current_status == "DOWN"
     assert Incident.objects.values().get() == before
+    assert AlertLog.objects.values().get() == alert
 
 
 @pytest.mark.parametrize("statement", [sql.INCIDENT_OPEN, sql.MONITOR_STATUS])
@@ -276,6 +283,9 @@ def test_duplicate_finalisation(monitor, code):
     incident = Incident.objects.get()
     assert incident.failed_run_count == (1 if code == 204 else 2)
     assert incident.status == ("RESOLVED" if code == 204 else "OPEN")
+    assert list(AlertLog.objects.order_by("pk").values_list("alert_type", flat=True)) == (
+        ["DOWN", "UP"] if code == 204 else ["DOWN"]
+    )
 
 
 def test_concurrent_open(monitor):
