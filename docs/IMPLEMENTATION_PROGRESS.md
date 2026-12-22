@@ -163,7 +163,7 @@ Phase 4 formally complete. The user confirmed all 30 browser checks, B1–B6 (in
 
 **Task 5.0 — Approved and complete.** Engineering readiness approved. No new dependencies or historical backfill.
 
-### Batch A — Tasks 5.1–5.3 — Human verification passed
+### Batch A — Tasks 5.1–5.3 — Approved and committed
 
 Automated verification passed on 22 December 2026 against baseline `79fdec4`.
 
@@ -175,7 +175,23 @@ Automated verification passed on 22 December 2026 against baseline `79fdec4`.
 - Independent focused tests passed 32/32 in 28.87 s. Full backend suite passed 559/559 in 145.34 s. Total distinct automated test inventory remains 659 (559 backend, 77 separate spike, 23 frontend).
 - All five worker-driven incident scenarios passed. Exactly one PENDING DOWN and one PENDING UP persisted for the original incident. Repeated failures created no duplicate alerts, and a subsequent outage created a separate incident.
 - All four PostgreSQL cleanup counts were zero (disposable databases, development check runs, incidents and alerts). Redis verification scans were empty. Redis persistence confirmed zero unsaved changes, zero background saves in progress and last save status ok. Development fingerprints unchanged. Git whitespace and expected eight-file scope confirmed.
-- **Engineering-approved, awaiting manual commit and push.** Hosted CI verification pending. Batch B owns publication, SMTP delivery, claims, retries and sweeping. No escalation behavior or live email in Batch A.
+- Committed and pushed at `21e306d`. User confirmed hosted CI #12 passed in 1 min 19 s.
+
+### Batch B — Tasks 5.4–5.6 — Human verification passed
+
+Automated verification passed on 22 December 2026 at baseline `21e306d`.
+
+- 5.4 Local Mailpit v1.27.8 on loopback 1025/8025. WSL SMTP EHLO and NOOP returned 250, inbox HTTP 200. Plain-text messages use the persisted transition, recipient and Message-ID, UTC timestamps and safe causes.
+- 5.5 Only new intents publish after commit. Q:alert_claim commits before SMTP. The 10 s SMTP timeout and 20/30 s prefork limits fit the two-minute claim. Q:alert_sent records acceptance. Q:alert_fail stores bounded errors. A crash or persistence failure after acceptance can duplicate delivery.
+- 5.6 The 30 s sweep invokes Q:alert_expire and Q:alert_sweep after check recovery commits. Up to 200 IDs are selected in order. Unpublished rows older than 60 s and attempts older than two minutes qualify. Fifth failures and abandoned fifth claims terminate as FAILED.
+- 570 backend tests passed in 172.22 s including 11 new delivery tests (focused 12.06 s). Corrected a test fixture to use the guarded monitor service. Retained 77 spikes and 23 frontend tests bring the inventory to 670. Dependency integrity, Ruff, Django, migration, Compose and Git checks passed.
+- Dispatch, recovery, security, retry, incidents and isolated Mailpit delivery passed. Seven worker-driven scenarios checked raw email headers, deduplication, dropped publication, connection failure, successful retry and terminal failures. Controlled timestamps and attempt counts simulated eligibility. Development fingerprints matched. Zero disposable databases, verifier processes, development runs/incidents/alerts, development emails and DB 14 verification keys. Disposable inboxes removed. Redis persistence 0/0/ok.
+- Independent human acceptance passed (25/25). The project mentor reviewed the user's terminal logs and Mailpit screenshots and granted engineering approval. Both Docker Compose configurations validated. PostgreSQL, Redis and Mailpit healthy. Dependency integrity, Ruff, Django and migration checks passed.
+- Independent focused delivery tests passed 11/11 in 12.62 s. Full backend suite passed 570/570 in 133.82 s. Total distinct test inventory remains 670 (570 backend, 77 retained spikes, 23 retained frontend).
+- Independent `--mailpit` demonstration passed. Exactly one DOWN and one UP email received from `alerts@apiwatch.local` by `engine@example.invalid`. DOWN Message-ID `<incident-1-DOWN@apiwatch.local>` and UP Message-ID `<incident-1-UP@apiwatch.local>` matched terminal output and visible email headers. Incident #1, monitor #1, HTTP 503 outage, UTC timestamps and five-second recovery duration verified.
+- Independent `--alerts` experiment passed all seven lifecycle scenarios. Duplicate SENT delivery suppressed, lost publication recovered by sweeping, SMTP connection failure followed by successful retry, simulated fifth failure and abandoned fifth claim both reached FAILED. Monitor health preserved.
+- Disposable PostgreSQL databases, development check runs, incidents and alert records all zero. Both Redis verification scans empty. Redis persistence confirmed zero unsaved changes, zero background saves in progress and last save status ok. Disposable Mailpit container removed. Development Mailpit remains healthy with two demonstration emails. Development fingerprints unchanged. Git whitespace passed and expected twelve-file scope confirmed.
+- **Engineering-approved, awaiting manual commit and push.** Hosted CI verification pending. At-least-once delivery permits duplicate emails after SMTP acceptance if SENT persistence fails. Batch C owns the pending crash-after-SMTP-acceptance experiment.
 
 ## Later dependencies
 

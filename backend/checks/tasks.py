@@ -12,6 +12,7 @@ from django.db import DatabaseError, IntegrityError, transaction
 from kombu.exceptions import OperationalError
 from redis.exceptions import RedisError
 
+from alerts import tasks as alerts
 from monitors.models import Monitor
 from monitors.validation import parse_expected_status_codes, required_budget
 from . import sql, safe_http
@@ -75,6 +76,7 @@ def dispatch():
 def sweep():
     sql.execute(sql.SWEEP_ABORT)
     enqueue(sql.SWEEP_REENQUEUE)
+    transaction.on_commit(alerts.sweep_alerts)
 
 
 def claim(pk, token, seconds):
@@ -132,7 +134,11 @@ def finish(run, token, attempt, code, elapsed, error, *, recorded_outcome=None):
         recipient = Monitor.objects.values_list("owner__email", flat=True).get(
             pk=run.monitor_id
         )
-        sql.execute(sql.ALERT_INSERT, transition[0][0], run.monitor_id, alert_type, recipient)
+        inserted = sql.execute(
+            sql.ALERT_INSERT, transition[0][0], run.monitor_id, alert_type, recipient
+        )
+        if inserted:
+            transaction.on_commit(lambda: alerts.publish(inserted[0][0]))
 
 
 def execute_attempts(run, token):

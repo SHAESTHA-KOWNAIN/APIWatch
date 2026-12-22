@@ -1,4 +1,4 @@
-"""WSL + Compose engine checks. Modes: default, --recovery, --security, --retry, --incidents."""
+"""Isolated engine checks. Only explicit --mailpit writes to the development inbox."""
 
 import os
 import threading
@@ -37,6 +37,12 @@ if sys.argv[1:] == ["--retry"]:
     os.environ["VERIFY_RETRY"] = "1"
     sys.argv.pop()
 retry = os.getenv("VERIFY_RETRY") == "1"
+if sys.argv[1:] not in (["worker"], ["beat"], ["trial"]):
+    os.environ.pop("VERIFY_MAIL", None)
+if sys.argv[1:] in (["--alerts"], ["--mailpit"]):
+    os.environ["VERIFY_MAIL"] = sys.argv[1]
+    sys.argv[1] = "--incidents"
+mail_mode = os.getenv("VERIFY_MAIL")
 if sys.argv[1:] == ["--incidents"]:
     os.environ["VERIFY_INCIDENTS"] = "1"
     sys.argv.pop()
@@ -65,6 +71,13 @@ from monitors.models import Monitor
 from django.contrib.auth import get_user_model
 
 settings.CELERY_BROKER_TRANSPORT_OPTIONS["global_keyprefix"] = key + ":"
+if mail_mode in ("--alerts", "--mailpit") and incidents:
+    settings.EMAIL_HOST = "127.0.0.1"
+    settings.EMAIL_PORT = 11025 if mail_mode == "--alerts" else 1025
+    settings.EMAIL_USE_TLS = settings.EMAIL_USE_SSL = False
+    settings.EMAIL_HOST_USER = settings.EMAIL_HOST_PASSWORD = ""
+else:
+    settings.EMAIL_BACKEND = "django.core.mail.backends.locmem.EmailBackend"
 app.conf.update(
     worker_enable_remote_control=False,
     broker_transport_options=settings.CELERY_BROKER_TRANSPORT_OPTIONS,
@@ -530,15 +543,22 @@ def verify_incidents(worker, tmp, owner):
     assert incident.duration_seconds == round(
         (incident.ended_at - incident.started_at).total_seconds()
     )
+    wait(lambda: AlertLog.objects.filter(delivery_status="SENT").count() == 2, 15)
     intents = list(AlertLog.objects.order_by("pk"))
     assert [row.alert_type for row in intents] == ["DOWN", "UP"]
     for row in intents:
         assert row.incident_id == incident.pk and row.monitor_id == monitor.pk
-        assert row.recipient == owner.email and row.delivery_status == "PENDING"
-        assert row.attempts == 0 and row.sent_at is None
+        assert row.recipient == owner.email and row.delivery_status == "SENT"
+        assert row.attempts == 1 and row.sent_at is not None
         assert row.dedup_key == f"incident:{incident.pk}:{row.alert_type}"
         assert row.message_id == f"<incident-{incident.pk}-{row.alert_type}@apiwatch.local>"
-    print("PASS one PENDING DOWN and one PENDING UP for incident", incident.pk, flush=True)
+    print("PASS one SENT DOWN and one SENT UP", [r.message_id for r in intents], flush=True)
+    if mail_mode == "--mailpit":
+        return
+    if mail_mode == "--alerts":
+        from verify_alerts import verify_delivery
+
+        return verify_delivery(wait, check, outage, intents, Path(tmp))
     outage.set()
     last = check(5, "DOWN")
     new = Incident.objects.get(status="OPEN")
@@ -725,6 +745,10 @@ if not child:
 elif sys.argv[1] == "trial":
     trial()
 elif sys.argv[1] == "worker":
+    if mail_mode == "--alerts":
+        from verify_alerts import install_faults
+
+        install_faults()
     if retry:
         from checks import tasks
 

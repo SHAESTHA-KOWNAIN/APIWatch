@@ -130,7 +130,35 @@ After pushing, open the repository's **Actions** tab and select the **CI** run f
 
 ## Phase 3 monitoring engine
 
-PostgreSQL owns schedules, execution snapshots, claims and attempt outcomes. Redis carries task IDs. The Celery prefork worker performs one GET attempt per execution, with DNS and IP checks on every hop. Beat dispatches every 15 seconds and sweeps every 30 seconds. Monitor health transitions, incident decisions and the retry loop are deferred to Phase 4.
+PostgreSQL owns schedules, execution snapshots, claims and attempt outcomes. Redis carries task IDs. The Celery prefork worker retries failed GETs within the frozen execution budget and checks DNS and IPs on every hop. Beat dispatches every 15 seconds and sweeps every 30 seconds. Incident transitions commit together with monitor health and alert intent.
+
+### Local notification delivery
+
+From the repository root in PowerShell, start the local services and run the optional inbox demonstration.
+
+```powershell
+docker compose up -d --wait postgres redis mailpit
+wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/c/Users/minha/Projects/APIWatch/backend && source ~/.venvs/apiwatch/bin/activate && python -u ../tools/verify-engine.py --mailpit'
+```
+
+Open [Mailpit](http://localhost:8025) and inspect the latest DOWN and UP messages for `engine@example.invalid`. In each message's raw source compare Message-ID with the terminal output. This explicit demonstration leaves the pair in the local inbox. Mailpit listens on loopback ports 1025 (SMTP) and 8025 (web), with forwarding disabled. See `.env.example` for the Django email defaults.
+
+For automated delivery checks, run the following from PowerShell. The disposable inbox needs free loopback ports 11025 and 18025. Other engine modes use in-memory email.
+
+```powershell
+$inbox = docker run --detach --rm -p 127.0.0.1:11025:1025 -p 127.0.0.1:18025:8025 axllent/mailpit:v1.27.8
+if ($LASTEXITCODE -ne 0) { throw 'Disposable Mailpit startup failed' }
+try {
+    wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/c/Users/minha/Projects/APIWatch/backend && source ~/.venvs/apiwatch/bin/activate && python -u ../tools/verify-engine.py --alerts'
+    if ($LASTEXITCODE -ne 0) { throw 'Alert verification failed' }
+} finally {
+    docker stop $inbox
+}
+```
+
+The verifier uses controlled HTTP responses, a dropped publication, a refused SMTP connection and aged database timestamps to exercise retry and expiration. The production sweep recovers unpublished intents after 60 seconds and attempted deliveries after two minutes. It expires abandoned fifth attempts. Existing pending intents are eligible.
+
+Delivery is at least once. A prefork worker commits its claim before SMTP, with a 10-second socket timeout and 20/30-second soft/hard limits inside the two-minute claim window. The claim relies on the parent enforcing the hard limit. SENT records SMTP acceptance. Final inbox delivery depends on the mail system. A crash after acceptance can cause a duplicate with the same Message-ID. Deleting a monitor removes its records but cannot recall in-flight or accepted mail.
 
 For local acceptance, start services from PowerShell at the repository root.
 
