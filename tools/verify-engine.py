@@ -39,7 +39,7 @@ if sys.argv[1:] == ["--retry"]:
 retry = os.getenv("VERIFY_RETRY") == "1"
 if sys.argv[1:] not in (["worker"], ["beat"], ["trial"]):
     os.environ.pop("VERIFY_MAIL", None)
-if sys.argv[1:] in (["--alerts"], ["--mailpit"]):
+if sys.argv[1:] in (["--alerts"], ["--mailpit"], ["--alert-crash"]):
     os.environ["VERIFY_MAIL"] = sys.argv[1]
     sys.argv[1] = "--incidents"
 mail_mode = os.getenv("VERIFY_MAIL")
@@ -71,9 +71,9 @@ from monitors.models import Monitor
 from django.contrib.auth import get_user_model
 
 settings.CELERY_BROKER_TRANSPORT_OPTIONS["global_keyprefix"] = key + ":"
-if mail_mode in ("--alerts", "--mailpit") and incidents:
+if mail_mode in ("--alerts", "--mailpit", "--alert-crash") and incidents:
     settings.EMAIL_HOST = "127.0.0.1"
-    settings.EMAIL_PORT = 11025 if mail_mode == "--alerts" else 1025
+    settings.EMAIL_PORT = 1025 if mail_mode == "--mailpit" else 11025
     settings.EMAIL_USE_TLS = settings.EMAIL_USE_SSL = False
     settings.EMAIL_HOST_USER = settings.EMAIL_HOST_PASSWORD = ""
 else:
@@ -85,7 +85,9 @@ app.conf.update(
 
 
 def record(kind, task):
-    if (recovery or retry) and task.name == "checks.tasks.run_check":
+    if ((recovery or retry) and task.name == "checks.tasks.run_check") or (
+        mail_mode == "--alert-crash" and task.name == "alerts.tasks.send_alert"
+    ):
         with open("events", "a") as f:
             print(
                 json.dumps(
@@ -154,9 +156,7 @@ def kill_child(worker, run, task_id, pid):
             "parent",
             worker.pid,
             task_id,
-            run.started_at,
-            "expiry",
-            run.lease_expires_at,
+            timezone.now() if run is None else (run.started_at, run.lease_expires_at),
             flush=True,
         )
         signal.pidfd_send_signal(fd, signal.SIGKILL)
@@ -475,7 +475,7 @@ def verify_incidents(worker, tmp, owner):
     from monitors.services import set_monitor_active
 
     monitor = Monitor.objects.get()
-    _, wait = event_helpers(worker, tmp)
+    events, wait = event_helpers(worker, tmp)
 
     def check(number, status):
         if number > 1:
@@ -509,6 +509,10 @@ def verify_incidents(worker, tmp, owner):
     assert incident.status == "OPEN" and incident.failed_run_count == 1
     down = AlertLog.objects.get()
     assert down.incident_id == incident.pk and down.alert_type == "DOWN"
+    if mail_mode == "--alert-crash":
+        from verify_alert_crash import verify_crash
+
+        return verify_crash(down, events, wait, lambda task, pid: kill_child(worker, None, task, pid))
     assert (
         incident.started_at == first.started_at
         and incident.last_failure_at == first.finished_at
@@ -745,6 +749,10 @@ if not child:
 elif sys.argv[1] == "trial":
     trial()
 elif sys.argv[1] == "worker":
+    if mail_mode == "--alert-crash":
+        from verify_alert_crash import install_barrier
+
+        install_barrier(record)
     if mail_mode == "--alerts":
         from verify_alerts import install_faults
 

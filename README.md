@@ -143,20 +143,18 @@ wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/c/Users/minha/Projects/APIWatch/backend &
 
 Open [Mailpit](http://localhost:8025) and inspect the latest DOWN and UP messages for `engine@example.invalid`. In each message's raw source compare Message-ID with the terminal output. This explicit demonstration leaves the pair in the local inbox. Mailpit listens on loopback ports 1025 (SMTP) and 8025 (web), with forwarding disabled. See `.env.example` for the Django email defaults.
 
-For automated delivery checks, run the following from PowerShell. The disposable inbox needs free loopback ports 11025 and 18025. Other engine modes use in-memory email.
+For automated delivery checks, run these commands sequentially from the repository root in Windows PowerShell. Each starts a fresh Mailpit container on loopback ports 11025 and 18025 and removes it in a finally block. Other engine modes use in-memory email.
 
 ```powershell
-$inbox = docker run --detach --rm -p 127.0.0.1:11025:1025 -p 127.0.0.1:18025:8025 axllent/mailpit:v1.27.8
-if ($LASTEXITCODE -ne 0) { throw 'Disposable Mailpit startup failed' }
-try {
-    wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/c/Users/minha/Projects/APIWatch/backend && source ~/.venvs/apiwatch/bin/activate && python -u ../tools/verify-engine.py --alerts'
-    if ($LASTEXITCODE -ne 0) { throw 'Alert verification failed' }
-} finally {
-    docker stop $inbox
-}
+powershell.exe -NoProfile -File tools/verify-alerts.ps1 -Mode alert-crash
+powershell.exe -NoProfile -File tools/verify-alerts.ps1 -Mode alerts
 ```
 
-The verifier uses controlled HTTP responses, a dropped publication, a refused SMTP connection and aged database timestamps to exercise retry and expiration. The production sweep recovers unpublished intents after 60 seconds and attempted deliveries after two minutes. It expires abandoned fifth attempts. Existing pending intents are eligible.
+The `--alert-crash` experiment uses real SMTP and a controlled HTTP outage. After Django reports acceptance, the disposable worker pauses before Q:alert_sent. The verifier checks raw Mailpit headers and the PENDING row, verifies child ownership and sends SIGKILL through a Linux process descriptor. Expect Celery to report WorkerLostError. During the two-minute wait, inspect the first email at [disposable Mailpit](http://127.0.0.1:18025). Beat sweeps every 30 seconds. Allow about three minutes for the run.
+
+On 22 December 2026 the replacement worker reclaimed the row after 132.565 s of natural elapsed time and recorded SENT after 132.925 s. Mailpit stored two distinct messages to `engine@example.invalid` with the same `<incident-1-DOWN@apiwatch.local>` Message-ID. Replay left one durable row, two attempts and two messages. Actual timings depend on the Beat schedule. A deterministic Message-ID helps identify duplicates but cannot guarantee provider-side deduplication. SMTP acceptance alone cannot prove delivery to the recipient's inbox.
+
+The separate `--alerts` verifier uses a dropped publication, a refused SMTP connection and aged database timestamps to exercise retry and expiration. The production sweep recovers unpublished intents after 60 seconds and attempted deliveries after two minutes. A fifth failure or an expired abandoned fifth claim leaves the notification FAILED. Escalation is deferred to optional Phase 9.
 
 Delivery is at least once. A prefork worker commits its claim before SMTP, with a 10-second socket timeout and 20/30-second soft/hard limits inside the two-minute claim window. The claim relies on the parent enforcing the hard limit. SENT records SMTP acceptance. Final inbox delivery depends on the mail system. A crash after acceptance can cause a duplicate with the same Message-ID. Deleting a monitor removes its records but cannot recall in-flight or accepted mail.
 

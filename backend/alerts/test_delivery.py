@@ -113,6 +113,21 @@ def test_accepted_persistence_failure(alert, monkeypatch):
         and alert.delivery_status == "PENDING"
         and alert.last_error is None
     )
+    assert alert.attempts == 1 and alert.sent_at is None
+    monkeypatch.setattr(tasks, "execute", execute)
+    tasks.send_alert(alert.pk)
+    assert len(mail.outbox) == 1
+    # Only this database regression test advances eligibility artificially.
+    age(alert)
+    tasks.send_alert(alert.pk)
+    tasks.send_alert(alert.pk)
+    row = AlertLog.objects.get()
+    assert row.pk == alert.pk and row.attempts == 2
+    assert row.delivery_status == "SENT" and row.sent_at
+    assert [msg.extra_headers["Message-ID"] for msg in mail.outbox] == [
+        alert.message_id, alert.message_id
+    ]
+    assert row.monitor.current_status == "DOWN" and row.incident.status == "OPEN"
 
 
 def test_deleted_during_send(alert, monkeypatch):
