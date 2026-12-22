@@ -79,6 +79,7 @@ export function createApiClient() {
   const detail = (id) => `/monitors/${id}/`
 
   return {
+    incidents: id => send(id ? detail(id) + 'incidents/' : '/incidents/', 'GET'),
     monitors: {
       list: () => send('/monitors/', 'GET'),
       detail: (id) => send(detail(id), 'GET'),

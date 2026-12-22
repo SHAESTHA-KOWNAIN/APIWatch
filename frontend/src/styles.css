@@ -142,7 +142,9 @@ ul.form-errors { padding-inline-start: 1.25rem; }
 .monitor-card dt { font-size: 0.875rem; color: var(--muted); }
 .monitor-card dd { margin: 0; }
 .monitor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
-.monitor-fields select {
+.dashboard-heading label { min-width: 0; max-width: 100%; }
+.dashboard-heading select, .monitor-fields select {
+  max-width: 100%;
   font: inherit;
   padding: 0.625rem;
   border: 1px solid #8798ad;

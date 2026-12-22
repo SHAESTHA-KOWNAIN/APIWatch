@@ -124,9 +124,9 @@ Earlier automated verification passed all 522 backend tests in 94.11 s.
 - Stages 3a–3c passed including lost publication, natural 31 s lease recovery in 45.376 s, four stale writes rejected, in-flight timeout in 10.976 s and all six security outcomes (1,003 ms HTTP timeout). Development fingerprints matched. No disposable databases, verifier processes, development runs or DB 14 verification keys remained. Redis BGSAVE succeeded with zero pending changes.
 - Batch B retains incident persistence, guarded transitions and health updates. Batch C retains incident APIs, UI, polling and end-to-end review. No incident or monitor health changes in Batch A. A crash after sending HTTP can still leave an unknown result and a repeated external request.
 
-### Batch B — Tasks 4.4–4.6 — Approved, awaiting manual commit and push
+### Batch B — Tasks 4.4–4.6 — Approved and committed
 
-**Human verification passed (26/26).** On 17 December 2026 the user confirmed independent acceptance and engineering review approval for commit. Commit and hosted CI confirmation are pending.
+**Human verification passed (26/26).** On 17 December 2026 the user confirmed independent acceptance and engineering review approval. Clean `main` matched `origin/main` at `32fa53e`. The user confirmed hosted CI #10 passed in 1 min 27 s.
 
 - All 548 backend tests passed in 90.97 s, including the focused engine and incident suite (96 in 47.72 s) and its incident subset (26 in 15.53 s). Separate spike regressions passed 77/77 in 19.68 s.
 - All five integration modes passed. Independent checks confirmed incident lifecycle, concurrency, rollback, fencing and retry recovery.
@@ -140,6 +140,24 @@ Automated verification passed on 16 December 2026 against baseline `0f35f22`.
 - `python ../tools/verify-engine.py --incidents` from the WSL backend used Beat for the initial dispatch and explicitly dispatched subsequent due fixture slots. Controlled HTTP produced UP, DOWN, DOWN, UP, DOWN with 1/3/3/1/3 attempts. Incident 1 survived pause/resume and resolved after 5 s with two failed runs. Incident 3 opened on recurrence. Sequence gaps are allowed.
 - Stage 3a recovered lost publication. Stage 3b recovered after natural expiry in 45.065 s, rejected duplicate and four stale operations and aborted on soft timeout in 10.982 s. Stage 3c passed all six outcomes including timeout at 1,002 ms. Retry sequence, exhaustion, recovery and delay timeout passed in 2.119/2.107/40.490/12.933 s respectively.
 - Verifier development fingerprints matched. Zero disposable verifier databases, development runs, incidents, verifier processes or Redis verification keys remained. DB 14 scans were empty before and after BGSAVE, with zero unsaved changes, zero active saves and last status ok.
+
+### Batch C — Tasks 4.7–4.9 — Engineering-approved, awaiting manual commit and push
+
+On 22 December 2026, the user confirmed independent human acceptance of B7 (dashboard lifecycle retest), B8 (PostgreSQL cleanup) and B9 (Redis and Git verification). Engineering review approved the batch for commit subject to confirmation of the previously completed acceptance checks. Remaining acceptance confirmation, manual commit, push and hosted CI are pending.
+
+- B7 passed all seven worker-driven scenarios and all six dashboard assertions, including browser visibility recovery, the complete incident lifecycle, ownership and deletion. The visibility-related verifier defect was resolved in `tools/incident_demo.py` by accounting for visible polling time within a bounded overall deadline and adding diagnostic observations. Production polling policy remains unchanged.
+- B8 confirmed zero disposable PostgreSQL databases, zero development check runs and zero development incidents. Development fingerprints were unchanged.
+- B9 confirmed zero Redis verification keys and persistence values `0, 0, ok`. Git whitespace passed and the expected ten-file scope was confirmed.
+- Automated verification inventory totals 653 distinct tests (553 backend, 77 separate spike and 23 frontend). All six engine integration modes passed in automated verification.
+
+- 4.7 Session-authenticated GET history at `/api/incidents/` and `/api/monitors/{id}/incidents/` follows the monitor array convention. Both scope by owner, join the monitor and order by descending start then ID. Foreign and missing monitors return identical 404s. Causes are limited to known categories and HTTP statuses. History is unpaginated, so payloads grow with retention.
+- 4.8 The dashboard refreshes monitors and the selected history every 15 s while visible, matching the dispatch cadence. React Query deduplicates reads per account and scope. Mutations invalidate history. Counts reflect the selected history and current monitor presentation. Paused open incidents show “Open, monitoring paused”.
+- 4.9 On 17 December 2026, 553 backend tests passed in 147.41 s including five new API cases (focused 5.13 s). Separate spikes passed 77/77 in 38.13 s. Frontend passed 23/23 in 12.96 s. Dependency, Ruff, Django, migration, ESLint, Vite build, both Compose configurations and nginx authentication and monitor smoke checks passed. Smoke scripts retain three disposable development accounts.
+- All five existing verifier modes passed. Stage 3a recovered lost publication, 3b recovered after SIGKILL and handled soft timeout in 10.982 s, 3c timed out at 1,002 ms. Retry recovery took 38.970 s. Incident 1 counted two failed runs and resolved after 5 s, then incident 3 opened.
+- The isolated browser modes serve the built SPA and Django on loopback port 8094. Open `/start` once to register and sign in with a disposable browser-generated password. `--dashboard` observes rendered states automatically. `--demo` accepts terminal commands `down`, `check`, `up` and `quit`. Run modes sequentially, with development writes idle for the fingerprint comparison. Phase 5 owns alert intent and delivery.
+
+- Chrome observed seven real worker runs without reload. Initial UP and fail-fail-success opened nothing. Two DOWN runs shared one incident. An UP completing while paused preserved DOWN and the open incident. Resume scheduled recovery, a subsequent failure opened a distinct incident, and deletion cleared history. Owner and foreign account API checks passed.
+- The first dashboard trial overlapped smoke account creation and failed its development fingerprint guard. The isolated rerun passed with matching fingerprints. Before the interactive demo, development runs and incidents, disposable verifier databases, verifier processes and DB 14 verification keys were zero. Redis BGSAVE completed with zero unsaved changes and status ok. The interactive trial keeps its own resources until quit. Git whitespace and scope passed. The secret scan matched a synthetic redaction test URL only.
 
 ## Later dependencies
 

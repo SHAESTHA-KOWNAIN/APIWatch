@@ -26,7 +26,8 @@ const make = id => createElement(AuthContext.Provider, { value: { checkSession: 
 test('dashboard shows loading, retries a failure, then isolates account caches', async t => {
   let request = 0
   let resolve
-  t.mock.method(globalThis, 'fetch', async () => {
+  t.mock.method(globalThis, 'fetch', async path => {
+    if (path.endsWith('/incidents/')) return Response.json([])
     request++
     if (request === 1) return new Promise(done => { resolve = done })
     return Response.json(request === 2 ? [{ id: 2, name: 'First owner', is_active: false,
@@ -49,6 +50,7 @@ test('offline mutation fails immediately and reconnect does not replay it', asyn
     url: 'https://user:secret@api.example/path?private=value#fragment', last_checked_at: 'invalid' }
   let attempts = 0
   t.mock.method(globalThis, 'fetch', async (path, options) => {
+    if (path.endsWith('/incidents/')) return Response.json([])
     if (path.endsWith('/csrf')) return Response.json({ csrfToken: 'fixture' })
     if (options.method === 'GET') return Response.json([row])
     attempts++
@@ -75,6 +77,7 @@ test('late mutation completion stays in the old account cache', async t => {
   let owner = 1
   let finish
   t.mock.method(globalThis, 'fetch', async (path, options) => {
+    if (path.endsWith('/incidents/')) return Response.json([])
     if (path.endsWith('/csrf')) return Response.json({ csrfToken: 'fixture' })
     if (options.method === 'GET') return Response.json(owner === 1 ? [row] : [])
     return new Promise(resolve => { finish = resolve })
@@ -100,6 +103,7 @@ test('expired session during a monitor write removes the account dashboard', asy
     if (path.endsWith('/me')) return expired
       ? Response.json({ detail: 'Authentication credentials were not provided.' }, { status: 403 })
       : Response.json({ id: 1 })
+    if (path.endsWith('/incidents/')) return Response.json([])
     if (path.endsWith('/csrf')) return Response.json({ csrfToken: 'fixture' })
     if (options.method === 'GET') return Response.json([row])
     writes++
@@ -125,6 +129,7 @@ test('create, failed edit, retry, pause, resume and confirmed deletion', async t
   const methods = []
   t.mock.method(globalThis, 'fetch', async (path, options) => {
     const { method, body } = options
+    if (path.endsWith('/incidents/')) return Response.json([])
     if (path.endsWith('/csrf')) return Response.json({ csrfToken: 'fixture' })
     methods.push([method, path])
     if (method === 'GET') return Response.json(path.endsWith('/3/') ? monitor : monitor ? [monitor] : [])
@@ -192,4 +197,58 @@ test('create, failed edit, retry, pause, resume and confirmed deletion', async t
   await view.findByText(/No monitors yet/)
   assert.equal(methods.filter(([method]) => method === 'DELETE').length, 1)
   assert.ok(methods.filter(([method, path]) => method === 'GET' && path === '/api/monitors/').length > 1)
+})
+
+const incident = { id: 17, monitor_name: 'Health', monitor_id: 7, status: 'OPEN',
+  is_active: true, started_at: new Date().toISOString(), failed_run_count: 2, cause: 'HTTP 503' }
+const target = { ...defaults, id: 7, name: 'Health', is_active: true, current_status: 'DOWN',
+  last_checked_at: incident.started_at, url: 'https://8.8.8.8' }
+
+test('history retries, switches scope, and clears private data on account change', async t => {
+  let attempts = 0
+  let owner = 1
+  t.mock.method(globalThis, 'fetch', async path => {
+    if (owner === 2) return Response.json([])
+    if (path === '/api/monitors/') return Response.json([target])
+    if (path === '/api/incidents/') {
+      if (!attempts++) return Response.json({}, { status: 503 })
+      return Response.json([incident])
+    }
+    assert.equal(path, '/api/monitors/7/incidents/')
+    return Response.json([{ ...incident, status: 'RESOLVED', duration_seconds: 42, ended_at: incident.started_at }])
+  })
+  const view = render(make(1))
+  fireEvent.click(await view.findByText('Retry history'))
+  await view.findByText('HTTP 503')
+  fireEvent.change(view.getByRole('combobox'), { target: { value: '7' } })
+  await view.findByText('42 s')
+  assert.ok(view.getByText('Resolved'))
+  owner = 2
+  view.rerender(make(2))
+  assert.equal(view.queryByText('HTTP 503'), null)
+  await view.findByText('No incidents recorded.')
+})
+
+test('history refreshes after pause, resume and permanent deletion', async t => {
+  let active = true
+  let deleted = false
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    if (path.endsWith('/csrf')) return Response.json({ csrfToken: 'fixture' })
+    if (options.method === 'DELETE') { deleted = true; return new Response(null, { status: 204 }) }
+    if (deleted) return Response.json([])
+    if (path.endsWith('/incidents/')) return Response.json([{ ...incident, is_active: active }])
+    if (options.method === 'POST') active = path.endsWith('/resume')
+    const row = { ...target, is_active: active }
+    return Response.json(options.method === 'GET' ? [row] : row)
+  })
+  const view = render(make(1))
+  await view.findByText('Open')
+  fireEvent.click(button(view, 'Pause'))
+  await view.findByText('Open, monitoring paused')
+  fireEvent.click(button(view, 'Resume'))
+  await view.findByText('Open')
+  fireEvent.click(button(view, 'Delete'))
+  fireEvent.click(button(view, 'Delete monitor'))
+  await view.findByText('No incidents recorded.')
+  assert.equal(view.queryByText('HTTP 503'), null)
 })

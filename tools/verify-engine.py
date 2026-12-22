@@ -41,6 +41,9 @@ if sys.argv[1:] == ["--incidents"]:
     os.environ["VERIFY_INCIDENTS"] = "1"
     sys.argv.pop()
 incidents = os.getenv("VERIFY_INCIDENTS") == "1"
+if sys.argv[1:] in (["--dashboard"], ["--demo"]):
+    os.environ["VERIFY_DASHBOARD"] = sys.argv.pop()
+dashboard_mode = os.getenv("VERIFY_DASHBOARD")
 child = len(sys.argv) > 1
 if not child:
     key = "apiwatch_verify_" + uuid4().hex
@@ -321,6 +324,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         assert self.headers["Host"] == "public.example"
         path = self.path.split("?")[0]
+        if dashboard_mode:
+            pause = fixture.pop("pause", None)
+            if pause:
+                try:
+                    pause()
+                finally:
+                    connection.close()
+            codes = fixture.get("sequence")
+            self.send_response(codes.pop(0) if codes else fixture["code"])
+            self.end_headers()
+            return
         if incidents:
             self.send_response(503 if outage.is_set() else 204)
             self.end_headers()
@@ -355,7 +369,7 @@ class Handler(BaseHTTPRequestHandler):
 
 @contextmanager
 def fixture_server():
-    if not (security or retry or incidents):
+    if not (security or retry or incidents or dashboard_mode):
         yield
         return
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -420,7 +434,7 @@ def fixture_dial(self, ip, port, *args):
             cursor.execute("SHOW " + name)
             assert cursor.fetchone()[0] == "5s"
     print("Validated IP, fixture stream, 5s database timeouts", flush=True)
-    if security or retry or incidents:
+    if security or retry or incidents or dashboard_mode:
         return original_dial(self, "127.0.0.1", int(os.environ["VERIFY_PORT"]), *args)
     if recovery:
         run = CheckRun.objects.get(pk=current_task.request.args[0])
@@ -437,6 +451,7 @@ def fixture_dial(self, ip, port, *args):
     return FixtureStream()
 
 
+fixture = {"code": 204}
 outage = threading.Event()
 
 
@@ -542,7 +557,7 @@ def trial():
             timeout_seconds=1,
             retry_count=0,
         )
-    if security or retry or incidents:
+    if security or retry or incidents or dashboard_mode:
         safe_http.ssrf.resolve_addresses = lambda *_: ["8.8.8.8"]
     if incidents:
         Monitor.objects.create(
@@ -574,7 +589,9 @@ def trial():
                 retry_count=0,
             )
     for name in (
-        () if recovery or security or retry or incidents else ("lost", "scheduled")
+        ()
+        if recovery or security or retry or incidents or dashboard_mode
+        else ("lost", "scheduled")
     ):
         Monitor.objects.create(owner=owner, name=name, url="http://8.8.8.8/")
         if name == "lost":
@@ -591,6 +608,11 @@ def trial():
                         start_new_session=True,
                     )
                 )
+            if dashboard_mode:
+                from incident_demo import dashboard
+
+                _, wait = event_helpers(processes[0], tmp)
+                return dashboard(wait, fixture, dashboard_mode == "--demo")
             if incidents:
                 return verify_incidents(processes[0], tmp, owner)
             if recovery:
@@ -691,7 +713,7 @@ elif sys.argv[1] == "worker":
         from checks import tasks
 
         tasks.sleep = retry_sleep
-    if security or retry or incidents:
+    if security or retry or incidents or dashboard_mode:
         safe_http.ssrf.resolve_addresses = answers
     safe_http.SafeBackend._connect_ip = fixture_dial
     app.worker_main(
