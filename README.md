@@ -158,6 +158,29 @@ The separate `--alerts` verifier uses a dropped publication, a refused SMTP conn
 
 Delivery is at least once. A prefork worker commits its claim before SMTP, with a 10-second socket timeout and 20/30-second soft/hard limits inside the two-minute claim window. The claim relies on the parent enforcing the hard limit. SENT records SMTP acceptance. Final inbox delivery depends on the mail system. A crash after acceptance can cause a duplicate with the same Message-ID. Deleting a monitor removes its records but cannot recall in-flight or accepted mail.
 
+### Phase 6 backend contracts
+
+All times are ISO 8601 UTC strings. Percentages are JSON numbers rounded to three decimal places with trailing zeroes optional. Missing percentages and unavailable response times are JSON null. The private routes require an authenticated session. POST and PATCH use JSON with the existing CSRF header. All these responses use no-store. Public reads ignore session cookies.
+
+| Route | Request and response |
+|---|---|
+| GET `/api/monitors/{id}/metrics/?range=24h` | Omit range for 24h. Also supports 7d, 30d and 90d. Other values give 400. Returns `range`, creation-clipped `start`, exclusive `as_of`, `uptime_pct`, `coverage_pct`, `granularity` and ascending `response_time_series`. |
+| GET `/api/monitors/{id}/runs/` | Array of up to 50 default-region runs ordered by scheduled time then ID descending. Each includes `id, scheduled_for, queued_at, started_at, finished_at, status, status_code, response_time_ms, error_type, abort_reason, slot_seconds, attempts`. Attempts ordered by `attempt_number` contain that number, `claim_number, started_at, finished_at, outcome, status_code, response_time_ms, error_type`. ABANDONED records stay visible. Protected configuration and error text are excluded. |
+| GET `/api/dashboard/summary` | Object with `as_of, total_monitors, pending, operational, down, paused, unverified, open_incidents`. The five monitor counts partition the owner's monitors. Open incidents include paused monitors. |
+| GET/POST `/api/status-pages/` | GET returns an ordered array. POST requires `title` (1–120), `slug` (1–64 ASCII letters, digits, hyphens or underscores, stored lowercase) and ordered unique `monitor_ids`. Explicit JSON `is_public: true` publishes. The API defaults to private, while direct SQL creation follows the schema default TRUE. Successful creation returns 201. Management objects contain `id, slug, title, is_public, created_at, monitor_ids`. |
+| PATCH `/api/status-pages/{id}/` | Returns the updated management object. Omitted fields retain existing values. Passing an empty monitor list clears selection. The transaction locks the owned page, then the selected owned monitors in primary-key order, then writes associations. Missing and foreign selections give the same 400. Duplicate slugs give 400. |
+| GET `/api/public/status/{slug}` | Anonymous. Private and missing pages both give 404. Returns only `title` and ordered `monitors`. Each entry contains `display_name, state, response_time_ms, uptime_pct, coverage_pct, incident_category`. Uses the latest successful default-region latency, 24h metrics and `outage` for an open incident or null. Selected monitor names are public unless a display alias is present. Keep labels suitable for public display. |
+
+Foreign and unknown monitor or management page IDs return equivalent 404s. The dashboard and public page share derived states. Inactive monitors are paused, active UNKNOWN monitors are pending, and known health with a missing check or age strictly above three intervals is unverified. Fresh UP and DOWN map to operational and down.
+
+For 24h and 7d, `granularity` is `run`. Each successful run supplies `at` (scheduled start) and nullable `response_time_ms`. Failed and missing slots have no sample. For 30d and 90d, `granularity` is `hour`. Each UTC hour supplies `at`, `partial` and nullable `avg_response_ms, p95_response_ms, min_response_ms, max_response_ms`. Missing history is a gap. Only the current partial hour uses raw data in these ranges. The first bucket can precede the requested start by less than one hour. Each percentile describes its own hour. The default-region slot constraint bounds short responses to 1,440 or 10,080 runs at one-minute cadence. Long series have at most 721 or 2,161 points.
+
+From the repository root with development writes idle, run the HTTP verifier in PowerShell. It uses a disposable PostgreSQL database, independent session cookies, a loopback Django WSGI server and a synthetic anonymous visitor.
+
+```powershell
+wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/c/Users/minha/Projects/APIWatch/backend && source ~/.venvs/apiwatch/bin/activate && python -u ../tools/verify-api.py'
+```
+
 ### Analytics rollups and rebuilding
 
 Beat schedules rollups at the top of every UTC hour. Each execution recomputes the last 24 full hours of default-region results to pick up missed executions and late completions. Coverage sums each completed run's original slot length. Hourly latency uses successful runs with a latency sample. The hourly p95 represents its own bucket.

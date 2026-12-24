@@ -1,10 +1,15 @@
 """Analytics queries for the MVP default region."""
 
 # Q:uptime_coverage. Return counts and historical seconds before percentages.
-RAW_METRICS = """
+RAW_COUNTS = """
 SELECT COUNT(*) FILTER (WHERE status = 'UP'),
        COUNT(*),
-       COALESCE(SUM(slot_seconds), 0),
+       COALESCE(SUM(slot_seconds), 0)
+"""
+
+RAW_METRICS = (
+    RAW_COUNTS
+    + """,
        ARRAY_AGG(response_time_ms ORDER BY scheduled_for) FILTER (
            WHERE status = 'UP' AND response_time_ms IS NOT NULL
        ),
@@ -13,6 +18,24 @@ FROM check_runs
 WHERE monitor_id = %(1)s AND region = 'default' AND status IN ('UP', 'DOWN')
   AND scheduled_for >= %(2)s AND scheduled_for < %(3)s
 """
+)
+
+# A public page needs only the three raw totals for each selected monitor.
+# Bind aligned arrays to keep the per-monitor creation cutoffs in one query.
+PAGE_METRICS = (
+    """
+SELECT selected.id, counts.*
+FROM unnest(%(1)s::bigint[], %(2)s::timestamptz[]) AS selected(id, start_at)
+CROSS JOIN LATERAL (
+"""
+    + RAW_COUNTS
+    + """
+    FROM check_runs
+    WHERE monitor_id = selected.id AND region = 'default' AND status IN ('UP','DOWN')
+      AND scheduled_for >= selected.start_at AND scheduled_for < %(3)s
+) counts
+"""
+)
 
 # Q:uptime_rollups. The two sources occupy disjoint UTC hour ranges.
 LONG_METRICS = """
@@ -32,6 +55,15 @@ SELECT COALESCE(stored.up, 0) + partial.up,
        COALESCE(stored.completed, 0) + partial.completed,
        COALESCE(stored.covered, 0) + COALESCE(partial.covered, 0)
 FROM stored CROSS JOIN partial
+"""
+
+PARTIAL_LATENCY = """
+SELECT AVG(response_time_ms)::int,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY response_time_ms)::int,
+       MIN(response_time_ms), MAX(response_time_ms)
+FROM check_runs
+WHERE monitor_id = %(1)s AND region = 'default' AND status = 'UP'
+  AND scheduled_for >= %(2)s AND scheduled_for < %(3)s
 """
 
 # Q:rollup. Lock surviving parents before inserting FK references. A deletion

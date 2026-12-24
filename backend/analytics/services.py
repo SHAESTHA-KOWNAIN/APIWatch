@@ -6,7 +6,9 @@ from django.db import connection, transaction
 from django.utils import timezone
 
 from checks.sql import execute
+from checks.models import CheckRun
 from . import sql
+from .models import HourlyRollup
 
 WINDOWS = {"24h": 1, "7d": 7, "30d": 30, "90d": 90}
 # "APWT", "ROLL" in ASCII. Shared by Beat and rebuild_rollups.
@@ -46,6 +48,11 @@ def percentage(numerator, denominator):
     )
 
 
+def elapsed_seconds(start, end):
+    elapsed = max(end - start, timedelta(0)) // timedelta(microseconds=1)
+    return Decimal(elapsed) / 1_000_000
+
+
 def monitor_metrics(monitor, window, *, as_of=None):
     """Compute metrics for a monitor already selected by the caller."""
     if window not in WINDOWS:
@@ -53,8 +60,7 @@ def monitor_metrics(monitor, window, *, as_of=None):
     end = utc(as_of if as_of is not None else timezone.now())
     start = max(end - timedelta(days=WINDOWS[window]), utc(monitor.created_at))
     # Divide integer microseconds to preserve exact sub-second denominators.
-    elapsed = max(end - start, timedelta(0)) // timedelta(microseconds=1)
-    duration = Decimal(elapsed) / 1_000_000
+    duration = elapsed_seconds(start, end)
     if not duration:
         return Metrics(start, end, duration, 0, 0, 0, None, None)
 
@@ -75,6 +81,14 @@ def monitor_metrics(monitor, window, *, as_of=None):
         )[0]
         samples, avg = None, None
 
+    return metrics_from_counts(
+        start, end, duration, up, completed, covered, samples, avg
+    )
+
+
+def metrics_from_counts(
+    start, end, duration, up, completed, covered, samples=None, avg=None
+):
     covered = int(covered)
     return Metrics(
         start,
@@ -88,6 +102,73 @@ def monitor_metrics(monitor, window, *, as_of=None):
         samples,
         avg,
     )
+
+
+def page_metrics(monitors, as_of):
+    """Compute the public 24h summary in one database statement."""
+    end = utc(as_of)
+    starts = {m.pk: max(end - timedelta(days=1), utc(m.created_at)) for m in monitors}
+    if not starts:
+        return {}
+    rows = execute(sql.PAGE_METRICS, list(starts), list(starts.values()), end)
+    results = {}
+    for pk, up, total, seconds in rows:
+        start = starts[pk]
+        results[pk] = metrics_from_counts(
+            start, end, elapsed_seconds(start, end), up, total, seconds
+        )
+    return results
+
+
+def response_series(monitor, window, metrics):
+    start, end = metrics.start, metrics.as_of
+    if window in ("24h", "7d"):
+        rows = (
+            CheckRun.objects.filter(
+                monitor=monitor,
+                region="default",
+                status="UP",
+                scheduled_for__gte=start,
+                scheduled_for__lt=end,
+            )
+            .order_by("scheduled_for")
+            .values_list("scheduled_for", "response_time_ms")
+        )
+        return "run", [
+            {"at": when, "response_time_ms": latency} for when, latency in rows
+        ]
+
+    if not metrics.window_seconds:
+        return "hour", []
+    split = hour_floor(end)
+    bucket = hour_floor(start)
+    fields = (
+        "avg_response_ms",
+        "p95_response_ms",
+        "min_response_ms",
+        "max_response_ms",
+    )
+    stored = {
+        when: values
+        for when, *values in HourlyRollup.objects.filter(
+            monitor=monitor, bucket_start__gte=bucket, bucket_start__lt=split
+        ).values_list("bucket_start", *fields)
+    }
+    if split < end:
+        stored[split] = execute(
+            sql.PARTIAL_LATENCY, monitor.pk, max(start, split), end
+        )[0]
+    points = []
+    while bucket < end:
+        points.append(
+            {
+                "at": bucket,
+                "partial": bucket == split,
+                **dict(zip(fields, stored.get(bucket, (None,) * 4), strict=True)),
+            }
+        )
+        bucket += timedelta(hours=1)
+    return "hour", points
 
 
 @dataclass(frozen=True)

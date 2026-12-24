@@ -219,7 +219,7 @@ Automated verification passed on 22 December 2026 at baseline `1c6e5e2`. From Po
 - Batch C (6.7–6.9) covers graphs, status page UI and end-to-end verification. Redis caching, rate limits and reliability instrumentation remain Phase 7. Retention jobs, deployment and load tests remain Phase 8. Multi-region aggregation, maintenance windows and escalation remain Phase 9.
 - Phase 5 results retained without rerunning suites.
 
-### Batch A — Tasks 6.1–6.3 — Human verification passed
+### Batch A — Tasks 6.1–6.3 — Approved and committed
 
 Started on main at `0fd5bc4`, matching origin/main. The Task 6.0 tracker change was the only initial working-tree modification.
 
@@ -232,7 +232,22 @@ Started on main at `0fd5bc4`, matching origin/main. The Task 6.0 tracker change 
 - Independent focused analytics suite passed 28 tests in 14.07 s. The retained automated inventory is 698 distinct tests (598 backend, 77 technical spikes, 23 frontend).
 - Independent verification observed actual Celery Beat publication and three successful prefork task completions by child PID 476. Raw metrics showed 2 successful runs, 3 completed runs, 720 covered seconds over 1,200 seconds, 66.667% uptime and 60.000% coverage. Hourly mean, p95, minimum and maximum latency were 150, 177, 120 and 180 ms respectively. Combined metrics showed 3 successful runs, 5 completed runs, 840 covered seconds over 7,260 seconds, 60.000% uptime and 11.570% coverage.
 - Idempotence, late completion, rebuild parity, invalid-range rejection and native cascade passed. The development fingerprint was unchanged. Disposable databases, development rollup rows, analytics verification Redis keys and remaining verifier processes were all zero. Git whitespace passed and the expected scope of five modified and eight new files was confirmed.
-- **Engineering-approved, awaiting manual commit and push.** Hosted CI verification is pending. Batch B has not started.
+- Approved and committed at `7674f56`. User confirmed hosted CI #15 passed in 1 min 10 s.
+
+### Batch B — Tasks 6.4–6.6 — Human verification passed
+
+Stage A passed on 24 December 2026 against clean main matching origin/main at `7674f56`. API contracts and independent reproduction are documented in README.
+
+- 6.4 Owner-scoped metrics support 24h/7d raw and 30d/90d hourly series with the current partial UTC hour, missing measurements and one as_of. Reused Batch A percentages and historical slot lengths. The latest 50 scheduled runs include ordered attempts and ABANDONED results through explicit safe fields.
+- 6.5 The session dashboard groups derived states using the dashboard's strict three-interval freshness boundary. Open incidents count independently, including paused monitors. Caching is deferred to Phase 7.
+- 6.6 Applied `status.0001_initial`. PostgreSQL inspection verified BIGSERIAL, unique slug, timestamp and boolean defaults, native cascades for all three references, composite selection key and the three specified indexes. Disposable reversal restored the full leaf set. The user approved keeping the database default TRUE while defaulting management API creation to private. Selection edits validate ownership under ordered locks. Independent PostgreSQL sessions exercised slug collisions, concurrent replacements and monitor deletion. Anonymous output uses an explicit allow-list and batched 24h counts.
+- Dependency integrity, Ruff, Django, migration drift and pending checks passed. Focused 31 passed in 11.87 s, included in 629 backend tests passed in 91.41 s. Retained 77 spikes and 23 frontend tests bring the distinct inventory to 729.
+- The disposable loopback verifier exercised independent CSRF-protected sessions and anonymous HTTP. All four windows returned 66.667% uptime and 59.992–59.997% coverage at live read times. Dashboard returned one monitor per state. Cross-owner reads, mixed-selection rollback, exact public fields, unpublishing and native cascade passed. The development fingerprint matched. Zero disposable API databases, remaining verifier processes, development pages and links. Git whitespace and twelve-file scope checked. The secret scan matched only an intentional example.invalid privacy fixture.
+- Independent human acceptance passed 24/24 and engineering approval was granted for 6.4 monitor metrics and recent runs, 6.5 dashboard summary and 6.6 status-page management and public API. The initial Docker engine availability issue was resolved without application changes. PostgreSQL and Redis were healthy. Dependency integrity, Ruff, Django system checks, migration drift and pending migration checks passed.
+- Independent inspection confirmed `status.0001_initial` applied, three native cascading foreign keys, composite association primary key, unique slug, TRUE database default and three indexes. Focused tests passed 31/31 in 15.14 s, included in the full backend regression of 629/629 in 128.55 s. Total distinct inventory is 729 (629 backend, 77 retained spikes, 23 retained frontend).
+- Real HTTP verification passed with two independent authenticated sessions and one anonymous client. Uptime was 66.667% across all ranges. Coverage was 59.995% (24h), 59.993% (7d), 59.990% (30d) and 59.988% (90d). Abandoned attempt visibility, all five dashboard states, owner isolation, private creation, atomic invalid-selection rejection, public allow-list, 180 ms public latency, immediate unpublishing and native cascade passed.
+- Independent cleanup confirmed zero disposable API databases, development status pages, associations and verifier processes. Development fingerprint unchanged. Git whitespace passed, twelve expected changed files confirmed and staging area empty.
+- **Engineering-approved, awaiting manual commit and push.** Hosted CI confirmation pending. Batch C awaits authorization.
 
 ## Later dependencies
 
