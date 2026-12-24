@@ -158,6 +158,22 @@ The separate `--alerts` verifier uses a dropped publication, a refused SMTP conn
 
 Delivery is at least once. A prefork worker commits its claim before SMTP, with a 10-second socket timeout and 20/30-second soft/hard limits inside the two-minute claim window. The claim relies on the parent enforcing the hard limit. SENT records SMTP acceptance. Final inbox delivery depends on the mail system. A crash after acceptance can cause a duplicate with the same Message-ID. Deleting a monitor removes its records but cannot recall in-flight or accepted mail.
 
+### Analytics rollups and rebuilding
+
+Beat schedules rollups at the top of every UTC hour. Each execution recomputes the last 24 full hours of default-region results to pick up missed executions and late completions. Coverage sums each completed run's original slot length. Hourly latency uses successful runs with a latency sample. The hourly p95 represents its own bucket.
+
+Short ranges use raw runs. The 30-day and 90-day ranges combine stored hourly counts with raw results from the current partial hour. The oldest complete bucket is included in full, even when the requested range starts partway through it. Coverage uses the elapsed duration clipped to the monitor's creation time.
+
+Use `python manage.py rebuild_rollups --from <timestamp> --to <timestamp>` in the backend virtual environment to rebuild a positive range of complete UTC hours. Supply ISO 8601 timestamps with offsets aligned to UTC hour boundaries. The end is exclusive and can be at most the start of the current UTC hour. The start must fall within the 30-day raw retention window. Rebuilds can recover only the raw rows still present. A valid date range cannot establish completeness after an out-of-band purge.
+
+Run the isolated verifier from Windows PowerShell with development writes idle.
+
+```powershell
+wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/c/Users/minha/Projects/APIWatch/backend && source ~/.venvs/apiwatch/bin/activate && python -u ../tools/verify-analytics.py'
+```
+
+The verifier uses disposable PostgreSQL and Redis resources and a two-second verifier-only Beat schedule. Expect 66.667% uptime, 60.000% coverage and a 150 ms mean in the raw fixture, then a stored bucket with hourly p95 of 177 ms. The verifier also checks late completion, rebuild parity, invalid-range rejection, cascade and cleanup.
+
 For local acceptance, start services from PowerShell at the repository root.
 
 ```powershell

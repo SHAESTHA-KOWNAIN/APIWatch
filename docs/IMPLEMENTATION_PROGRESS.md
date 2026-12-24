@@ -191,9 +191,9 @@ Automated verification passed on 22 December 2026 at baseline `21e306d`.
 - Independent `--mailpit` demonstration passed. Exactly one DOWN and one UP email received from `alerts@apiwatch.local` by `engine@example.invalid`. DOWN Message-ID `<incident-1-DOWN@apiwatch.local>` and UP Message-ID `<incident-1-UP@apiwatch.local>` matched terminal output and visible email headers. Incident #1, monitor #1, HTTP 503 outage, UTC timestamps and five-second recovery duration verified.
 - Independent `--alerts` experiment passed all seven lifecycle scenarios. Duplicate SENT delivery suppressed, lost publication recovered by sweeping, SMTP connection failure followed by successful retry, simulated fifth failure and abandoned fifth claim both reached FAILED. Monitor health preserved.
 - Disposable PostgreSQL databases, development check runs, incidents and alert records all zero. Both Redis verification scans empty. Redis persistence confirmed zero unsaved changes, zero background saves in progress and last save status ok. Disposable Mailpit container removed. Development Mailpit remains healthy with two demonstration emails. Development fingerprints unchanged. Git whitespace passed and expected twelve-file scope confirmed.
-- Approved and committed at `1c6e5e2` on main, matching origin/main. Hosted CI confirmation pending.
+- Approved and committed at `1c6e5e2`. User-confirmed hosted CI #13 passed in 1 min 34 s.
 
-### Batch C — Tasks 5.7–5.9 — Human verification passed
+### Batch C — Tasks 5.7–5.9 — Approved and committed
 
 Automated verification passed on 22 December 2026 at baseline `1c6e5e2`. From PowerShell at the repository root run `powershell.exe -NoProfile -File tools/verify-alerts.ps1 -Mode alert-crash`, then repeat with `-Mode alerts`. See README for isolation and timing.
 
@@ -206,7 +206,33 @@ Automated verification passed on 22 December 2026 at baseline `1c6e5e2`. From Po
 - Human browser inspection verified the correct sender, recipient, DOWN subject, incident identification, UTC timestamp, HTTP 503 failure reason and deterministic Message-ID in Mailpit content and headers. UP notification also visible.
 - Independent existing notification integration passed all seven scenarios, including lost publication recovery, connection failure and successful retry, duplicate SENT delivery, fifth-attempt failure and abandoned fifth-claim expiry.
 - Independent cleanup confirmed zero disposable PostgreSQL databases and zero development check runs, incidents and alert records. Redis scans empty before and after BGSAVE, persistence 0/0/ok. Only healthy development Mailpit remains, with both original messages preserved. Development fingerprints unchanged. Git diff --check passed and expected six-file scope confirmed.
-- **Engineering-approved, awaiting manual commit and push.** Hosted CI confirmation pending. Phase 5 implementation and independent human acceptance are complete. Formal Phase 5 closure awaits Git and hosted CI confirmation.
+- **Phase 5 formally complete.** Batch C committed at `0fd5bc4`, verified locally on clean main matching origin/main before Task 6.0. User-confirmed hosted CI #14 passed in 1 min 24 s, with 14/14 successful hosted runs. CI #12 passed in 1 min 19 s at `21e306d`. Batch C independent acceptance was 24/24, including SMTP crash recovery in 132.716064 s. Baseline inventory is 670 distinct tests (570 backend, 77 spikes, 23 frontend).
+
+## Phase 6 — Analytics
+
+### Task 6.0 — Readiness assessment complete and engineering-approved
+
+**READY WITH DECISIONS.** Existing runs persist UTC schedule, historical slot length, terminal result and successful-attempt latency. The analytics and status apps are placeholders. Existing owner-scoped APIs, session/CSRF plumbing, Celery Beat and React Query can be reused. Installed Django 5.2.20 supports composite primary keys. Recharts is planned for Batch C.
+
+- Approved for Batch A are explicit NULL percentages for nonpositive durations, half-open UTC windows, whole oldest-hour inclusion for long ranges, retention checks and a transaction-scoped advisory lock before rollup aggregation. The printed raw SQL's PostgreSQL LEAST expression can return 100 for a NULL quotient.
+- Batch B (6.4–6.6) covers metrics and response-time series, owner-scoped dashboard summary, and status page management and public output. Approve wire formats and public range before implementation. Confirm placement of the recent-run endpoint listed in Architecture §4 and needed by the monitor detail screen.
+- Batch C (6.7–6.9) covers graphs, status page UI and end-to-end verification. Redis caching, rate limits and reliability instrumentation remain Phase 7. Retention jobs, deployment and load tests remain Phase 8. Multi-region aggregation, maintenance windows and escalation remain Phase 9.
+- Phase 5 results retained without rerunning suites.
+
+### Batch A — Tasks 6.1–6.3 — Human verification passed
+
+Started on main at `0fd5bc4`, matching origin/main. The Task 6.0 tracker change was the only initial working-tree modification.
+
+- 6.1 Raw metrics passed the interval-change and pause fixture in PostgreSQL. It returned 2 successes, 3 completions, 720 covered seconds over 1,200 elapsed seconds, 66.667% uptime, 60.000% coverage and a 150 ms mean from 120/180 ms samples. A public-IP literal fixture replaced a reserved hostname that failed DNS validation. The verifier dispatches no HTTP checks.
+- 6.2 Applied `analytics.0001_initial` to local PostgreSQL after explicit scope approval resolved the earlier runtime review block. Verified the native cascade, composite key, four CHECK constraints, nullable latency columns and absence of an extra index. Migration reversal and reapplication passed in the disposable test database, with all migration leaves restored. Existing development application data matched before and after migration, excluding the new table and Django metadata.
+- 6.2–6.3 Scheduled and manual rollups share a transaction-scoped advisory lock acquired before a READ COMMITTED aggregate statement. Tests observed independent connections block on the writer and on a competing delete. The queued rebuild saw a newly completed run after lock release, deletion prevented insertion for the deleted monitor, and an injected post-write error rolled back the write and released the lock. Rebuild tests cover retention, timestamp and hour boundaries, idempotence and preservation outside the requested range.
+- On 24 December 2026 the isolated two-second Beat schedule published the real rollup task at 08:13:21.861 UTC. Prefork child 545 completed task `b9f2b6a0-4e62-4188-a0b7-73327a69fe0e`. The initial bucket had 2 successes, 3 completions, 720 covered seconds and mean/p95/min/max of 150/177/120/180 ms. A repeat preserved the bucket, a late completion raised it to 4 completions and 780 covered seconds, and adding the current partial hour gave 3/5 successes, 840 covered seconds, 60.000% uptime and 11.570% coverage. Rebuild parity, invalid-range rejection and native cascade passed. The verifier preserved the development fingerprint. PostgreSQL, Redis and process checks confirmed zero disposable databases, analytics keys or verifier processes. Development rollup rows remained zero.
+- Dependency integrity, Ruff lint, Django system check, migration drift, pending-migration check, frontend lint and Git whitespace/scope checks passed. Backend 598 passed in 106.07 s including 28 focused analytics tests passed separately in 21.32 s. Technical spikes 77 passed in 16.17 s after restarting Docker and restoring PostgreSQL. Frontend 23 passed in 7.09 s. **698 distinct tests passed.** No Phase 5 acceptance or integration was repeated.
+- The user confirmed all 24 independent human acceptance checks passed and engineering approval was granted. PostgreSQL and Redis were healthy. Dependency integrity, Ruff and Django system checks passed, with no migration drift or pending migrations. `analytics.0001_initial` was applied. Native PostgreSQL inspection verified the composite primary key, four CHECK constraints, nullable latency statistics, ON DELETE CASCADE and only the primary-key index.
+- Independent focused analytics suite passed 28 tests in 14.07 s. The retained automated inventory is 698 distinct tests (598 backend, 77 technical spikes, 23 frontend).
+- Independent verification observed actual Celery Beat publication and three successful prefork task completions by child PID 476. Raw metrics showed 2 successful runs, 3 completed runs, 720 covered seconds over 1,200 seconds, 66.667% uptime and 60.000% coverage. Hourly mean, p95, minimum and maximum latency were 150, 177, 120 and 180 ms respectively. Combined metrics showed 3 successful runs, 5 completed runs, 840 covered seconds over 7,260 seconds, 60.000% uptime and 11.570% coverage.
+- Idempotence, late completion, rebuild parity, invalid-range rejection and native cascade passed. The development fingerprint was unchanged. Disposable databases, development rollup rows, analytics verification Redis keys and remaining verifier processes were all zero. Git whitespace passed and the expected scope of five modified and eight new files was confirmed.
+- **Engineering-approved, awaiting manual commit and push.** Hosted CI verification is pending. Batch B has not started.
 
 ## Later dependencies
 

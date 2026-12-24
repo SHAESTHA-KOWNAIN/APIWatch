@@ -14,6 +14,7 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 import os
 from pathlib import Path
 from dotenv import load_dotenv
+from celery.schedules import crontab
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = BASE_DIR.parent
@@ -194,4 +195,8 @@ CELERY_BROKER_TRANSPORT_OPTIONS = {"socket_timeout": 3, "socket_connect_timeout"
 CELERY_BEAT_SCHEDULE = {
     "dispatch": {"task": "checks.tasks.dispatch", "schedule": 15.0},
     "sweep": {"task": "checks.tasks.sweep", "schedule": 30.0},
+    "rollup-hourly": {
+        "task": "analytics.tasks.rollup_hourly",
+        "schedule": crontab(minute=0),
+    },
 }
